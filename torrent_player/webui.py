@@ -921,6 +921,9 @@ def make_handler(catalog: Any = None, stream_resolver: Any = None,
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "TorraUI/0.1"
+        # Small page/API replies must not wait on Nagle + delayed
+        # ACK (notably slow on Windows loopback).
+        disable_nagle_algorithm = True
 
         def log_message(self, *args):  # keep stdout clean
             pass
@@ -940,25 +943,25 @@ def make_handler(catalog: Any = None, stream_resolver: Any = None,
         def _send(self, status: int, body: bytes, content_type: str,
                   head_only: bool = False,
                   extra: dict[str, str] | None = None) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data: http: https:; "
-                "media-src 'self' http: https: blob:; "
-                "style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-                "base-uri 'none'; form-action 'self'")
-            for name, value in (extra or {}).items():
-                self.send_header(name, value)
-            self.end_headers()
-            if head_only or not body:
-                return
             try:
-                self.wfile.write(body)
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; img-src 'self' data: http: "
+                    "https:; media-src 'self' http: https: blob:; "
+                    "style-src 'unsafe-inline'; "
+                    "script-src 'unsafe-inline'; "
+                    "base-uri 'none'; form-action 'self'")
+                for name, value in (extra or {}).items():
+                    self.send_header(name, value)
+                self.end_headers()
+                if not head_only and body:
+                    self.wfile.write(body)
             except ConnectionError:
                 pass  # browser navigated away (incl. WinError 10053)
 
@@ -1219,6 +1222,9 @@ class WebUIServer:
                 addon_client_factory=addon_client_factory))
         self._server.daemon_threads = True
         self._thread: threading.Thread | None = None
+        self._serving = False
+        self._stopped = False
+        self._lock = threading.Lock()
 
     @property
     def url(self) -> str:
@@ -1227,23 +1233,63 @@ class WebUIServer:
         return f"http://{host}:{port}/"
 
     def start(self) -> str:
-        if self._thread is None:
-            self._thread = threading.Thread(
-                target=self._server.serve_forever,
-                kwargs={"poll_interval": 0.05}, daemon=True)
-            self._thread.start()
+        """Start in a background thread; returns the base URL.
+
+        Idempotent while running. A stopped server cannot restart
+        (its socket is closed), so that raises instead of hanging.
+        """
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("WebUIServer already stopped")
+            if self._thread is None and not self._serving:
+                self._thread = threading.Thread(
+                    target=self._serve, daemon=True)
+                self._thread.start()
         return self.url
 
+    def _serve(self) -> None:
+        self._serving = True
+        try:
+            # Short poll: shutdown() latency is bounded by it, and
+            # the 0.5s default made every stop() feel hung.
+            self._server.serve_forever(poll_interval=0.05)
+        finally:
+            self._serving = False
+
     def stop(self) -> None:
-        if self._thread is not None:
-            self._server.shutdown()
-            self._thread = None
-        self._server.server_close()
+        """Stop serving; safe before start() and safe to repeat.
+
+        shutdown() blocks forever if serve_forever never ran, so it
+        is only called once a serve loop exists. The background
+        thread is joined and verified dead before returning.
+        """
+        with self._lock:
+            if self._stopped:
+                return
+            thread = self._thread
+            if thread is not None or self._serving:
+                self._server.shutdown()
+            self._server.server_close()
+            if thread is not None \
+                    and thread is not threading.current_thread():
+                thread.join(timeout=5)
+                if thread.is_alive():
+                    raise RuntimeError(
+                        "WebUIServer thread did not stop within 5s")
+            self._stopped = True
 
     def serve_forever(self) -> None:
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("WebUIServer already stopped")
+            if self._thread is not None or self._serving:
+                raise RuntimeError("WebUIServer already serving")
+            self._serving = True
         try:
-            self._server.serve_forever()
+            self._server.serve_forever(poll_interval=0.05)
         finally:
+            self._serving = False
+            self._stopped = True
             self._server.server_close()
 
     def __enter__(self) -> "WebUIServer":

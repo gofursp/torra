@@ -14,15 +14,57 @@ import sys
 from pathlib import Path
 
 
+def _configure_stdio() -> None:
+    """Make stdout/stderr replace unencodable characters.
+
+    A legacy Windows console encoding (cp1252/cp437 and friends)
+    cannot represent every character in a URL or state path;
+    without this, printing one raises UnicodeEncodeError and kills
+    the CLI.  Reconfiguring to errors="replace" keeps output
+    flowing with a placeholder for anything unrepresentable.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
+def _safe_print(message="", *, file=None) -> None:
+    """print() that never raises UnicodeEncodeError.
+
+    Falls back to writing the message encoded with the stream's
+    own encoding and errors="replace" when the stream rejects a
+    character (e.g. a narrow console encoding that could not be
+    reconfigured, or a captured stream in tests).
+    """
+    stream = sys.stdout if file is None else file
+    try:
+        print(message, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        data = (str(message) + "\n").encode(encoding, errors="replace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            buffer.write(data)
+            flush = getattr(buffer, "flush", None)
+            if callable(flush):
+                flush()
+        else:
+            stream.write(data.decode(encoding, errors="replace"))
+
+
 def _play(args) -> int:
     from .playback import DependencyError, play_magnet
     try:
         session = play_magnet(args.magnet, file_index=args.file_index,
                               subtitle_urls=tuple(args.subtitle or ()))
     except DependencyError as exc:
-        print(f"torra: {exc}", file=sys.stderr)
+        _safe_print(f"torra: {exc}", file=sys.stderr)
         return 2
-    print(f"Memutar lewat {session.url} (Ctrl+C untuk berhenti)")
+    _safe_print(f"Memutar lewat {session.url} (Ctrl+C untuk berhenti)")
     try:
         session.wait()
     except KeyboardInterrupt:
@@ -48,8 +90,8 @@ def _serve(args) -> int:
                              storage_path=state_path)
     server = WebUIServer(service, state=TorraState(state_path),
                          host=args.host, port=args.port)
-    print(f"Torra UI: {server.url} (state: {state_path}, "
-          f"Ctrl+C untuk berhenti)")
+    _safe_print(f"Torra UI: {server.url} (state: {state_path}, "
+                f"Ctrl+C untuk berhenti)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -58,6 +100,7 @@ def _serve(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "serve":
         serve = argparse.ArgumentParser(prog="torra serve")

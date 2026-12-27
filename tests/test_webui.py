@@ -18,7 +18,7 @@ for _var in ("NO_PROXY", "no_proxy"):
             _hosts.append(_host)
     os.environ[_var] = ",".join(_hosts)
 
-from torrent_player.webui import WebUIServer
+from torrent_player.webui import WebUIServer, make_handler
 
 ITEM_KEYS = {
     "id", "title", "type", "year", "poster", "overview", "genres",
@@ -30,7 +30,7 @@ def fetch(url, method="GET"):
     """Return (status, headers, body-text); HTTP errors are results."""
     req = urllib.request.Request(url, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             return r.status, r.headers, r.read().decode("utf-8")
     except urllib.error.HTTPError as e:
         try:
@@ -297,6 +297,26 @@ class TestWebUIDefaultsAndFallbacks(unittest.TestCase):
             self.assertIn("<video", body)
             self.assertIn("Stream belum tersedia", body)
 
+
+
+class TestWebUIServerLifecycle(unittest.TestCase):
+    def test_stop_before_start_and_repeated_stop(self):
+        server = WebUIServer(catalog=[])
+        server.stop()  # must not wait for a serve loop that never ran
+        server.stop()  # idempotent
+        with self.assertRaises(RuntimeError):
+            server.start()
+
+    def test_start_stop_repeated_stop_joins_thread(self):
+        server = WebUIServer(catalog=[])
+        self.assertEqual(server.start(), server.url)
+        self.assertEqual(server.start(), server.url)  # idempotent
+        server.stop()
+        self.assertFalse(server._thread.is_alive())
+        server.stop()  # idempotent
+
+    def test_handler_disables_nagle(self):
+        self.assertTrue(make_handler([]).disable_nagle_algorithm)
 
 if __name__ == "__main__":
     unittest.main()

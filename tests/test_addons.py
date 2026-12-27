@@ -25,7 +25,7 @@ for _var in ("NO_PROXY", "no_proxy"):
 from torrent_player.addons import (
     AddonClient, AddonConnectionError, AddonHTTPError,
     AddonProtocolError, AddonRouter, AddonServer, AddonTimeoutError,
-    Catalog, Manifest, Meta, Resource, Stream, Subtitle,
+    Catalog, Manifest, Meta, Resource, Stream, Subtitle, make_handler,
 )
 from torrent_player.example_addon import FILMS, ID_PREFIX, build_router
 
@@ -195,12 +195,12 @@ class ExampleAddonServerCase(unittest.TestCase):
         cls.server.stop()
 
     def client(self, **kw):
-        return AddonClient(self.base, timeout=5, **kw)
+        return AddonClient(self.base, timeout=15, **kw)
 
     def test_manifest_via_base_and_manifest_url(self):
         for url in (self.base, self.base + "/",
                     self.server.manifest_url):
-            manifest = AddonClient(url, timeout=5).manifest()
+            manifest = AddonClient(url, timeout=15).manifest()
             self.assertEqual(manifest.name,
                              "Torra Public Domain Films (example)")
             self.assertTrue(manifest.supports(
@@ -255,14 +255,14 @@ class ExampleAddonServerCase(unittest.TestCase):
                "https_proxy": "http://127.0.0.1:9",
                "NO_PROXY": "", "no_proxy": ""}
         with mock.patch.dict(os.environ, env):
-            manifest = AddonClient(self.base, timeout=5).manifest()
+            manifest = AddonClient(self.base, timeout=15).manifest()
         self.assertEqual(manifest.id,
                          "org.torra.example.public-domain")
 
     def test_head_and_cors_headers(self):
         req = urllib.request.Request(self.server.manifest_url,
                                      method="HEAD")
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.headers["Access-Control-Allow-Origin"],
                              "*")
@@ -277,46 +277,64 @@ class StubAddon:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            disable_nagle_algorithm = True
+
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
                 action = outer.routes.get(self.path)
                 if action is None:
-                    self.send_response(404)
-                    self.send_header("Content-Length", "2")
-                    self.end_headers()
-                    self.wfile.write(b"{}")
+                    try:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "2")
+                        self.end_headers()
+                        self.wfile.write(b"{}")
+                    except ConnectionError:
+                        pass
                     return
                 if callable(action):
                     action(self)
                     return
                 status, body = action
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type",
+                                     "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except ConnectionError:
+                    pass
 
         self.routes = routes
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
+        self._stopped = False
         self._thread = threading.Thread(
-            target=self._server.serve_forever, daemon=True)
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05}, daemon=True)
         self._thread.start()
         host, port = self._server.server_address[:2]
         self.base = f"http://{host}:{port}"
 
     def stop(self):
+        # Idempotent, with the serve thread joined and verified.
+        if self._stopped:
+            return
         self._server.shutdown()
         self._server.server_close()
+        self._thread.join(timeout=5)
+        if self._thread.is_alive():
+            raise AssertionError("stub server thread did not stop")
+        self._stopped = True
 
 
 class TestClientValidation(unittest.TestCase):
     def run_stub(self, routes):
         stub = StubAddon(routes)
         self.addCleanup(stub.stop)
-        return AddonClient(stub.base, timeout=5)
+        return AddonClient(stub.base, timeout=15)
 
     def test_invalid_json_and_shape(self):
         client = self.run_stub({
@@ -350,7 +368,7 @@ class TestClientValidation(unittest.TestCase):
                           "pad": "y" * 5000}).encode("utf-8")
         stub = StubAddon({"/manifest.json": (200, big)})
         self.addCleanup(stub.stop)
-        client = AddonClient(stub.base, timeout=5, max_bytes=1024)
+        client = AddonClient(stub.base, timeout=15, max_bytes=1024)
         with self.assertRaises(AddonProtocolError):
             client.manifest()
 
@@ -387,6 +405,27 @@ class TestClientValidation(unittest.TestCase):
         self.assertEqual(client.transport_url,
                          "torra://example.invalid/addon/manifest.json")
 
+
+
+class TestAddonServerLifecycle(unittest.TestCase):
+    def test_stop_before_start_and_repeated_stop(self):
+        server = AddonServer(build_router())
+        server.stop()  # must not wait for a serve loop that never ran
+        server.stop()  # idempotent
+        with self.assertRaises(RuntimeError):
+            server.start()
+
+    def test_start_stop_repeated_stop_joins_thread(self):
+        server = AddonServer(build_router())
+        self.assertEqual(server.start(), server.url)
+        self.assertEqual(server.start(), server.url)  # idempotent
+        server.stop()
+        self.assertFalse(server._thread.is_alive())
+        server.stop()  # idempotent
+
+    def test_handler_disables_nagle(self):
+        self.assertTrue(
+            make_handler(build_router()).disable_nagle_algorithm)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,11 @@
+import io
 import os
 import subprocess
 import sys
+import tempfile
 import threading
+import time
+import types
 import unittest
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,7 +24,9 @@ for _var in ("NO_PROXY", "no_proxy"):
             _hosts.append(_host)
     os.environ[_var] = ",".join(_hosts)
 
-from torrent_player import playback
+from torrent_player import cli, playback
+from torrent_player.adapters import libtorrent_adapter as lt_adapter
+from torrent_player.adapters import mpv_adapter
 from torrent_player.addons import Stream, Subtitle
 from torrent_player.playback import (
     DependencyError, PlaybackSession, check_dependencies,
@@ -134,7 +140,7 @@ class TestDependencies(PlaybackTestCase):
         self.assertEqual(set(deps), {"libtorrent", "mpv"})
         self.assertTrue(all(isinstance(v, bool) for v in deps.values()))
 
-    def test_missing_everything_raises_with_apt_hint(self):
+    def test_missing_everything_raises_with_install_hint(self):
         with mock.patch.object(
                 playback, "check_dependencies",
                 return_value={"libtorrent": False, "mpv": False}):
@@ -145,7 +151,16 @@ class TestDependencies(PlaybackTestCase):
         self.assertEqual(err.missing, ["libtorrent", "mpv"])
         self.assertIn("libtorrent", str(err))
         self.assertIn("mpv", str(err))
-        self.assertIn("apt install python3-libtorrent mpv", str(err))
+        # The hint must suit this OS: apt/sudo is Linux-only.
+        if sys.platform.startswith("linux"):
+            self.assertIn("apt install python3-libtorrent mpv", str(err))
+        elif sys.platform.startswith("win"):
+            self.assertNotIn("apt", str(err))
+            self.assertNotIn("sudo", str(err))
+            self.assertIn("pip install libtorrent", str(err))
+        elif sys.platform == "darwin":
+            self.assertIn("brew install libtorrent-rasterbar mpv",
+                          str(err))
 
     def test_partial_injection_only_checks_the_rest(self):
         # Engine+bridge injected, player not: only mpv is required,
@@ -157,7 +172,14 @@ class TestDependencies(PlaybackTestCase):
                 play_magnet(MAGNET, engine_factory=FakeEngine,
                             bridge_factory=FakeBridge)
         self.assertEqual(cm.exception.missing, ["mpv"])
-        self.assertIn("apt install mpv", str(cm.exception))
+        if sys.platform.startswith("linux"):
+            self.assertIn("apt install mpv", str(cm.exception))
+        elif sys.platform.startswith("win"):
+            self.assertNotIn("apt", str(cm.exception))
+            self.assertNotIn("sudo", str(cm.exception))
+            self.assertIn("mpv.io", str(cm.exception))
+        elif sys.platform == "darwin":
+            self.assertIn("brew install mpv", str(cm.exception))
         self.assertEqual(FakeEngine.instances, [])
 
     def test_real_environment_fallback(self):
@@ -175,6 +197,32 @@ class TestDependencies(PlaybackTestCase):
                     "magnet:?dn=no-hash", None):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 play_magnet(bad, **fake_pipeline())
+
+    def test_windows_hint_never_suggests_apt_or_sudo(self):
+        with mock.patch.object(sys, "platform", "win32"):
+            err = DependencyError(["libtorrent", "mpv"])
+            lt_msg = lt_adapter._missing_libtorrent_message()
+            mpv_msg = mpv_adapter._missing_mpv_message()
+        for message in (str(err), lt_msg, mpv_msg):
+            self.assertNotIn("apt", message)
+            self.assertNotIn("sudo", message)
+        self.assertIn("pip install libtorrent", str(err))
+        self.assertIn("pip install libtorrent", lt_msg)
+        self.assertIn("mpv.io", mpv_msg)
+
+    def test_linux_and_macos_hints(self):
+        with mock.patch.object(sys, "platform", "linux"):
+            self.assertIn(
+                "sudo apt install python3-libtorrent mpv",
+                str(DependencyError(["libtorrent", "mpv"])))
+            self.assertIn("sudo apt install mpv",
+                          mpv_adapter._missing_mpv_message())
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertIn(
+                "brew install libtorrent-rasterbar mpv",
+                str(DependencyError(["libtorrent", "mpv"])))
+            self.assertIn("brew install mpv",
+                          mpv_adapter._missing_mpv_message())
 
 
 # --------------------------------------------------------------- play_magnet
@@ -240,6 +288,26 @@ class TestPlayMagnet(PlaybackTestCase):
                         bridge_factory=FakeBridge, player=boom)
         self.assertTrue(FakeBridge.instances[0].stopped)
         self.assertTrue(FakeEngine.instances[0].closed)
+
+    def test_player_failure_does_not_leak_pump_thread(self):
+        # Regression: the pump thread starts before the player is
+        # launched, so a launch failure must release the original
+        # session that owns it -- releasing a stand-in session left
+        # the thread pumping a closed engine forever.
+        def boom(url, extra):
+            raise RuntimeError("mpv exploded")
+
+        with self.assertRaises(RuntimeError):
+            play_magnet(MAGNET, engine_factory=FakeEngine,
+                        bridge_factory=FakeBridge, player=boom)
+        engine = FakeEngine.instances[0]
+        self.assertTrue(engine.closed)
+        alive = [t for t in threading.enumerate()
+                 if t.name == "torra-pump" and t.is_alive()]
+        self.assertEqual(alive, [])
+        calls = engine.pump_calls
+        time.sleep(0.45)  # > two pump intervals (0.2s)
+        self.assertEqual(engine.pump_calls, calls)
 
 
 # ------------------------------------------------------------ session wait
@@ -352,6 +420,138 @@ class TestPlayStream(PlaybackTestCase):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 play_stream(bad, player=player)
         self.assertEqual(player.calls, [])
+
+
+# ------------------------------------------------------- libtorrent adapter
+def make_fake_lt(has_metadata=True):
+    class FakeFile:
+        offset = 0
+        size = 1024
+
+    class FakeFiles:
+        def at(self, index):
+            return FakeFile()
+
+    class FakeInfo:
+        def piece_length(self):
+            return 256
+
+        def num_pieces(self):
+            return 4
+
+        def files(self):
+            return FakeFiles()
+
+    class FakeHandle:
+        def status(self):
+            return types.SimpleNamespace(has_metadata=has_metadata)
+
+        def torrent_file(self):
+            return FakeInfo()
+
+        def set_piece_deadline(self, piece, deadline_ms):
+            pass
+
+        def have_piece(self, piece):
+            return False
+
+        def read_piece(self, piece):
+            return b""
+
+    class FakeParams:
+        save_path = None
+        flags = 0
+
+    class FakeSession:
+        instances = []
+
+        def __init__(self, settings):
+            self.settings = settings
+            self.params = None
+            self.handle = None
+            self.removed = []
+            FakeSession.instances.append(self)
+
+        def add_torrent(self, params):
+            self.params = params
+            self.handle = FakeHandle()
+            return self.handle
+
+        def remove_torrent(self, handle):
+            self.removed.append(handle)
+
+    fake = types.SimpleNamespace(
+        session=FakeSession,
+        parse_magnet_uri=lambda magnet: FakeParams(),
+        torrent_flags=types.SimpleNamespace(sequential_download=1))
+    return fake, FakeSession
+
+
+class TestLibtorrentAdapter(unittest.TestCase):
+    def test_save_path_uses_system_temp_dir(self):
+        fake, sessions = make_fake_lt()
+        with mock.patch.object(lt_adapter, "lt", fake):
+            engine = lt_adapter.LibtorrentEngine(MAGNET)
+        expected = os.path.join(tempfile.gettempdir(),
+                                "torrent-player-cache")
+        self.assertEqual(engine.save_path, expected)
+        self.assertEqual(sessions.instances[0].params.save_path,
+                         expected)
+        engine.close()
+
+    def test_metadata_wait_times_out_and_cleans_up(self):
+        fake, sessions = make_fake_lt(has_metadata=False)
+        with mock.patch.object(lt_adapter, "lt", fake):
+            with self.assertRaises(TimeoutError):
+                lt_adapter.LibtorrentEngine(
+                    MAGNET, metadata_timeout=0.05)
+        session = sessions.instances[0]
+        self.assertEqual(session.removed, [session.handle])
+
+    def test_close_is_idempotent_and_pump_stops(self):
+        fake, sessions = make_fake_lt()
+        with mock.patch.object(lt_adapter, "lt", fake):
+            engine = lt_adapter.LibtorrentEngine(MAGNET)
+        engine.close()
+        engine.close()
+        session = sessions.instances[0]
+        self.assertEqual(session.removed, [session.handle])
+        self.assertIsNone(engine.handle)
+        self.assertIsNone(engine.session)
+        engine.pump()  # no-op after close, must not raise
+
+    def test_bad_metadata_timeout_rejected(self):
+        for bad in (0, -1, "soon", True):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                lt_adapter.LibtorrentEngine(
+                    MAGNET, metadata_timeout=bad)
+
+
+# -------------------------------------------------------------------- cli
+class TestCliSafePrint(unittest.TestCase):
+    def test_unencodable_text_is_replaced_not_raised(self):
+        class NarrowStream:
+            encoding = "ascii"
+
+            def __init__(self):
+                self.buffer = io.BytesIO()
+
+            def write(self, text):
+                text.encode("ascii")  # raises like a narrow console
+                self.buffer.write(text.encode("ascii"))
+
+            def flush(self):
+                pass
+
+        stream = NarrowStream()
+        cli._safe_print("Memutar: caf\u00e9 \u2014 ok", file=stream)
+        self.assertEqual(stream.buffer.getvalue(),
+                         b"Memutar: caf? ? ok\n")
+
+    def test_plain_text_prints_normally(self):
+        stream = io.StringIO()
+        cli._safe_print("halo", file=stream)
+        self.assertEqual(stream.getvalue(), "halo\n")
 
 
 # ---------------------------------------------------------------- subtitles

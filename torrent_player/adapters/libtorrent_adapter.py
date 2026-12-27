@@ -1,4 +1,4 @@
-"""libtorrent adapter (optional dependency: python3-libtorrent).
+"""libtorrent adapter (optional dependency: libtorrent).
 
 Applies PieceScheduler plans via set_piece_deadline/piece_priority and
 feeds finished pieces into MemoryPieceStore. Not imported by the core,
@@ -6,6 +6,9 @@ so the core stays testable without libtorrent installed.
 """
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
 import time
 
 try:
@@ -16,35 +19,115 @@ except ImportError:  # pragma: no cover
 from ..scheduler import PieceScheduler
 from ..store import MemoryPieceStore
 
+# Seconds to wait for magnet metadata before giving up.  A magnet
+# with no reachable peers would otherwise block here forever.
+DEFAULT_METADATA_TIMEOUT = 120.0
+
+
+def _missing_libtorrent_message() -> str:
+    if sys.platform.startswith("win"):
+        hint = "pip install libtorrent"
+    elif sys.platform == "darwin":
+        hint = "brew install libtorrent-rasterbar"
+    elif sys.platform.startswith("linux"):
+        hint = "sudo apt install python3-libtorrent"
+    else:
+        hint = "pip install libtorrent"
+    return f"libtorrent not installed (install with: {hint})"
+
 
 class LibtorrentEngine:
-    def __init__(self, magnet: str, file_index: int = 0):
+    def __init__(self, magnet: str, file_index: int = 0, *,
+                 save_path: str | None = None,
+                 metadata_timeout: float | None
+                 = DEFAULT_METADATA_TIMEOUT):
+        self.session = None
+        self.handle = None
+        self.scheduler = None
+        self.store = None
+        self._closed = False
+        if metadata_timeout is not None and (
+                isinstance(metadata_timeout, bool)
+                or not isinstance(metadata_timeout, (int, float))
+                or metadata_timeout <= 0):
+            raise ValueError(
+                "metadata_timeout must be a positive number of "
+                f"seconds or None: {metadata_timeout!r}")
         if lt is None:
-            raise RuntimeError(
-                "libtorrent not installed (apt install python3-libtorrent)")
-        self.session = lt.session({"listen_interfaces": "0.0.0.0:6881"})
-        params = lt.parse_magnet_uri(magnet)
-        params.save_path = "/tmp/torrent-player-cache"
-        params.flags |= lt.torrent_flags.sequential_download
-        self.handle = self.session.add_torrent(params)
+            raise RuntimeError(_missing_libtorrent_message())
+        if save_path is None:
+            # Portable cache dir: the OS temp dir, not a hardcoded
+            # POSIX path (which does not exist on Windows).
+            save_path = os.path.join(tempfile.gettempdir(),
+                                     "torrent-player-cache")
+        self.save_path = save_path
+        os.makedirs(save_path, exist_ok=True)
+        try:
+            self.session = lt.session(
+                {"listen_interfaces": "0.0.0.0:6881"})
+            params = lt.parse_magnet_uri(magnet)
+            params.save_path = save_path
+            params.flags |= lt.torrent_flags.sequential_download
+            self.handle = self.session.add_torrent(params)
+            self._wait_for_metadata(metadata_timeout)
+            info = self.handle.torrent_file()
+            f = info.files().at(file_index)
+            self.scheduler = PieceScheduler(
+                piece_length=info.piece_length(),
+                piece_count=info.num_pieces(),
+                file_offset=f.offset, file_length=f.size)
+            self.store = MemoryPieceStore(
+                file_length=f.size, piece_length=info.piece_length(),
+                file_offset=f.offset, on_demand=self._on_demand)
+            self.handle.set_piece_deadline  # noqa: B018 - capability check
+        except BaseException:
+            # Do not leave a live session/torrent behind when setup
+            # fails partway (metadata timeout included).
+            self.close()
+            raise
+
+    def _wait_for_metadata(self, timeout: float | None) -> None:
+        deadline = None if timeout is None \
+            else time.monotonic() + timeout
         while not self.handle.status().has_metadata:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"timed out after {timeout:g}s waiting for "
+                    "torrent metadata (no reachable peers?)")
             time.sleep(0.1)
-        info = self.handle.torrent_file()
-        f = info.files().at(file_index)
-        self.scheduler = PieceScheduler(
-            piece_length=info.piece_length(),
-            piece_count=info.num_pieces(),
-            file_offset=f.offset, file_length=f.size)
-        self.store = MemoryPieceStore(
-            file_length=f.size, piece_length=info.piece_length(),
-            file_offset=f.offset, on_demand=self._on_demand)
-        self.handle.set_piece_deadline  # noqa: B018 - capability check
+
+    def close(self) -> None:
+        """Remove the torrent and drop the session. Idempotent."""
+        if self._closed:
+            return
+        self._closed = True
+        handle, self.handle = self.handle, None
+        session, self.session = self.session, None
+        if session is not None and handle is not None:
+            remove = getattr(session, "remove_torrent", None)
+            if callable(remove):
+                try:
+                    remove(handle)
+                except Exception:
+                    pass
+        # Dropping the last session reference lets libtorrent tear
+        # the session down; there is no explicit session close call.
+
+    def __enter__(self) -> "LibtorrentEngine":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def _on_demand(self, start: int, end: int) -> None:
+        if self._closed or self.handle is None:
+            return
         self.scheduler.seek(start)
         self.apply_plan()
 
     def apply_plan(self) -> None:
+        if self._closed or self.handle is None:
+            return
         have = self.store.have()
         for plan in self.scheduler.plan(have=have):
             self.handle.piece_priority(plan.piece, plan.priority)
@@ -53,6 +136,8 @@ class LibtorrentEngine:
 
     def pump(self) -> None:
         """Move finished pieces into the RAM store; call in a loop."""
+        if self._closed or self.handle is None:
+            return
         for piece in range(self.scheduler.piece_count):
             if self.handle.have_piece(piece) \
                     and piece not in self.store.have():

@@ -3,8 +3,8 @@
 Stdlib only.  The two heavy dependencies are optional and checked
 explicitly, never assumed:
 
-* ``libtorrent`` (apt: python3-libtorrent) -- torrent engine.
-* ``mpv`` (apt: mpv) -- the player process.
+* ``libtorrent`` -- torrent engine.
+* ``mpv`` -- the player process.
 
 When a needed dependency is absent, :func:`play_magnet` /
 :func:`play_stream` raise :class:`DependencyError` naming what is
@@ -38,26 +38,60 @@ __all__ = [
     "check_dependencies", "play_magnet", "play_stream",
 ]
 
-# dependency name -> apt package that provides it
+# dependency name -> apt package that provides it (Linux only)
 _APT_PACKAGES = {"libtorrent": "python3-libtorrent", "mpv": "mpv"}
+# dependency name -> Homebrew formula that provides it (macOS only)
+_BREW_PACKAGES = {"libtorrent": "libtorrent-rasterbar", "mpv": "mpv"}
 
 _YT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _install_hint(missing) -> str:
+    """Install instructions for `missing`, suited to this OS.
+
+    apt/sudo is only ever suggested on Linux; Windows and macOS get
+    their own routes instead of a command that cannot work there.
+    """
+    missing = list(missing)
+    if sys.platform.startswith("win"):
+        hints = []
+        if "libtorrent" in missing:
+            hints.append("pip install libtorrent")
+        if "mpv" in missing:
+            hints.append("install mpv from https://mpv.io/installation/ "
+                         "and add mpv.exe to PATH")
+        hints.extend(f"install {name}" for name in missing
+                     if name not in ("libtorrent", "mpv"))
+        return "; ".join(hints)
+    if sys.platform == "darwin":
+        packages = " ".join(_BREW_PACKAGES.get(m, m) for m in missing)
+        return f"brew install {packages}"
+    if sys.platform.startswith("linux"):
+        packages = " ".join(_APT_PACKAGES.get(m, m) for m in missing)
+        return f"sudo apt install {packages}"
+    hints = []
+    if "libtorrent" in missing:
+        hints.append("pip install libtorrent")
+    if "mpv" in missing:
+        hints.append("install mpv from https://mpv.io/installation/")
+    hints.extend(f"install {name}" for name in missing
+                 if name not in ("libtorrent", "mpv"))
+    return "; ".join(hints)
 
 
 class DependencyError(RuntimeError):
     """A required external dependency (libtorrent / mpv) is absent.
 
     ``missing`` is the list of absent dependency names, e.g.
-    ``["libtorrent", "mpv"]``; the message names them and gives the
-    apt command that installs them.
+    ``["libtorrent", "mpv"]``; the message names them and gives
+    install instructions for the current operating system.
     """
 
     def __init__(self, missing):
         self.missing = list(missing)
-        packages = " ".join(_APT_PACKAGES.get(m, m) for m in self.missing)
         super().__init__(
             "missing dependencies: " + ", ".join(self.missing)
-            + f" -- install with: sudo apt install {packages}")
+            + f" -- install with: {_install_hint(self.missing)}")
 
 
 def check_dependencies() -> dict:
@@ -199,7 +233,8 @@ class PlaybackSession:
     def _release(self) -> None:
         self._pump_stop.set()
         thread, self._pump_thread = self._pump_thread, None
-        if thread is not None and thread is not threading.current_thread():
+        if thread is not None and thread is not threading.current_thread() \
+                and thread.is_alive():
             thread.join(timeout=2)
         bridge, self.bridge = self.bridge, None
         if bridge is not None:
@@ -294,6 +329,7 @@ def play_magnet(magnet: str, file_index: int = 0, subtitle_urls=(), *,
 
     engine = engine_factory(magnet, file_index)
     bridge = None
+    session = None
     try:
         store = getattr(engine, "store", engine)
         bridge = bridge_factory(store)
@@ -304,9 +340,15 @@ def play_magnet(magnet: str, file_index: int = 0, subtitle_urls=(), *,
         session._start_pump()
         session.process = _launch_player(player, url, subtitle_urls)
     except BaseException:
-        # Never leak a bridge/engine when a later stage fails.
-        PlaybackSession("", "stopped", bridge=bridge,
-                        engine=engine)._release()
+        # Never leak a bridge/engine -- or the pump thread -- when a
+        # later stage fails.  Release the original session: it owns
+        # the pump thread, so releasing a fresh stand-in session
+        # would leave that thread running against a closed engine.
+        if session is not None:
+            session.stop()
+        else:
+            PlaybackSession("", "stopped", bridge=bridge,
+                            engine=engine)._release()
         raise
     if wait:
         session.wait()

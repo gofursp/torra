@@ -49,24 +49,84 @@ _STORAGE_VERSION = 1
 _OWN_SECTIONS = ("settings", "addons", "users", "sessions")
 
 
-def _replace_with_retry(src, dst) -> None:
-    """``os.replace`` with a short retry on ``PermissionError``.
+#: Backoff between retries of a transiently locked file (see
+#: :func:`_with_permission_retry`): 11 attempts over ~11.5 s.  The
+#: early steps stay short so the common brief lock clears quickly;
+#: the long tail covers a slow antivirus/indexer scan on Windows,
+#: which can hold a just-written file well past a couple of seconds.
+_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.5, 2.0, 2.5, 3.0)
 
-    On Windows, replacing a file that another handle briefly holds
-    open (antivirus/indexer scan, a reader that has not closed yet)
-    fails with WinError 5/32 even though the same call succeeds a
-    moment later; POSIX allows the rename unconditionally.  Retry
-    for up to ~2.7 s before giving up so a transient lock does not
-    lose a state write.
+
+def _with_permission_retry(operation):
+    """Run ``operation()``, retrying transient ``PermissionError``.
+
+    On Windows, touching a file that another handle briefly holds
+    open (antivirus/indexer scan, a reader/writer that has not
+    closed yet) fails with WinError 5/32 even though the same call
+    succeeds a moment later; POSIX allows it unconditionally.  Only
+    ``PermissionError`` is retried, and the final failure is
+    re-raised unchanged -- a genuinely locked or read-only file
+    still surfaces as an error, just after the retry window.
     """
-    for attempt in range(10):
+    for delay in (*_RETRY_DELAYS, None):
         try:
-            os.replace(src, dst)
-            return
+            return operation()
         except PermissionError:
-            if attempt == 9:
+            if delay is None:
                 raise
-            time.sleep(0.05 * (attempt + 1))
+            time.sleep(delay)
+
+
+def _replace_with_retry(src, dst) -> None:
+    """``os.replace`` with retry on a transient Windows lock."""
+    _with_permission_retry(lambda: os.replace(src, dst))
+
+
+def _read_text_with_retry(path: Path) -> str:
+    """Read ``path`` as UTF-8, retrying a transient Windows lock.
+
+    A directory is not a transient lock, so it fails immediately
+    instead of burning the whole retry window.
+    """
+    if path.is_dir():
+        return path.read_text(encoding="utf-8")
+    return _with_permission_retry(
+        lambda: path.read_text(encoding="utf-8"))
+
+
+def _mkdir_with_retry(parent: Path) -> None:
+    """``mkdir(parents=True, exist_ok=True)`` with lock retry.
+
+    Another process creating the directory first (or a scanner
+    briefly holding it) is success, not an error, once the
+    directory is actually there.
+    """
+    for delay in (*_RETRY_DELAYS, None):
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            return
+        except FileExistsError:
+            if parent.is_dir():
+                return
+            raise
+        except PermissionError:
+            if parent.is_dir():
+                return
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _unlink_with_retry(path) -> None:
+    """Remove a temp file, retrying a transient Windows lock.
+
+    Already-gone is success; a lock that outlasts the retry window
+    still raises ``PermissionError`` for the caller to handle.
+    """
+    try:
+        _with_permission_retry(lambda: os.unlink(path))
+    except FileNotFoundError:
+        pass
 
 
 #: Settings used until the user changes them.  ``update_settings``
@@ -306,10 +366,17 @@ class TorraState:
     # -- persistence --------------------------------------------------
 
     def _read(self) -> dict:
-        if self.path is None or not self.path.exists():
+        if self.path is None:
             self._signature = None
             return {}
-        text = self.path.read_text(encoding="utf-8").strip()
+        try:
+            # No exists() pre-check: the file can vanish (or a lock
+            # can clear) between the check and the read, and an
+            # inaccessible file must not masquerade as an empty one.
+            text = _read_text_with_retry(self.path).strip()
+        except FileNotFoundError:
+            self._signature = None
+            return {}
         self._signature = self._stat_signature()
         if not text:
             return {}
@@ -369,9 +436,9 @@ class TorraState:
     def _write_atomic(self, doc: dict) -> None:
         assert self.path is not None
         parent = self.path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(parent), prefix=self.path.name + ".", suffix=".tmp")
+        _mkdir_with_retry(parent)
+        fd, tmp_name = _with_permission_retry(lambda: tempfile.mkstemp(
+            dir=str(parent), prefix=self.path.name + ".", suffix=".tmp"))
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 json.dump(doc, fh, ensure_ascii=False, indent=2,
@@ -382,8 +449,11 @@ class TorraState:
             _replace_with_retry(tmp_name, self.path)
         except BaseException:
             try:
-                os.unlink(tmp_name)
+                _unlink_with_retry(tmp_name)
             except OSError:
+                # The temp file got its full retry window; do not
+                # mask the original write failure with a cleanup
+                # failure (a leftover .tmp is the lesser evil).
                 pass
             raise
         if os.name == "nt":

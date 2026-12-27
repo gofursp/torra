@@ -930,6 +930,9 @@ def make_handler(router: AddonRouter):
     """BaseHTTPRequestHandler subclass serving `router` as JSON."""
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # Small JSON replies must not wait on Nagle + delayed ACK
+        # (notably slow on Windows loopback).
+        disable_nagle_algorithm = True
 
         def log_message(self, *args):  # keep stdout clean
             pass
@@ -955,19 +958,18 @@ def make_handler(router: AddonRouter):
         def _dispatch(self, head_only: bool):
             status, payload = router.handle(self.command, self.path)
             body = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type",
-                             "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            # Addons are consumed cross-origin by design.
-            self.send_header("Access-Control-Allow-Origin", "*")
-            if status == 405:
-                self.send_header("Allow", "GET, HEAD")
-            self.end_headers()
-            if head_only:
-                return
             try:
-                self.wfile.write(body)
+                self.send_response(status)
+                self.send_header("Content-Type",
+                                 "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                # Addons are consumed cross-origin by design.
+                self.send_header("Access-Control-Allow-Origin", "*")
+                if status == 405:
+                    self.send_header("Allow", "GET, HEAD")
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
             except ConnectionError:
                 pass  # client went away (incl. WinError 10053 abort)
 
@@ -985,8 +987,10 @@ class AddonServer:
         # Daemon handler threads: server_close() must not block joining
         # a keep-alive handler whose client has already vanished.
         self._server.daemon_threads = True
-        self._thread = threading.Thread(
-            target=self._server.serve_forever, daemon=True)
+        self._thread: threading.Thread | None = None
+        self._serving = False
+        self._stopped = False
+        self._lock = threading.Lock()
 
     @property
     def url(self) -> str:
@@ -998,15 +1002,61 @@ class AddonServer:
         return self.url + "/manifest.json"
 
     def start(self) -> str:
-        """Start in a background thread; returns the base URL."""
-        self._thread.start()
+        """Start in a background thread; returns the base URL.
+
+        Idempotent while running. A stopped server cannot restart
+        (its socket is closed), so that raises instead of hanging.
+        """
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("AddonServer already stopped")
+            if self._thread is None and not self._serving:
+                self._thread = threading.Thread(
+                    target=self._serve, daemon=True)
+                self._thread.start()
         return self.url
 
+    def _serve(self) -> None:
+        self._serving = True
+        try:
+            # Short poll: shutdown() latency is bounded by it, and
+            # the 0.5s default made every stop() feel hung.
+            self._server.serve_forever(poll_interval=0.05)
+        finally:
+            self._serving = False
+
     def serve_forever(self) -> None:
-        self._server.serve_forever()
+        with self._lock:
+            if self._stopped:
+                raise RuntimeError("AddonServer already stopped")
+            if self._thread is not None or self._serving:
+                raise RuntimeError("AddonServer already serving")
+            self._serving = True
+        try:
+            self._server.serve_forever(poll_interval=0.05)
+        finally:
+            self._serving = False
+            self._stopped = True
+            self._server.server_close()
 
     def stop(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-        if self._thread.is_alive():
-            self._thread.join(timeout=5)
+        """Stop serving; safe before start() and safe to repeat.
+
+        shutdown() blocks forever if serve_forever never ran, so it
+        is only called once a serve loop exists. The background
+        thread is joined and verified dead before returning.
+        """
+        with self._lock:
+            if self._stopped:
+                return
+            thread = self._thread
+            if thread is not None or self._serving:
+                self._server.shutdown()
+            self._server.server_close()
+            if thread is not None \
+                    and thread is not threading.current_thread():
+                thread.join(timeout=5)
+                if thread.is_alive():
+                    raise RuntimeError(
+                        "AddonServer thread did not stop within 5s")
+            self._stopped = True

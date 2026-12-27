@@ -1,8 +1,11 @@
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -13,6 +16,34 @@ from torrent_player.catalog import (
     InMemoryCatalogSource,
     Library,
 )
+
+# Same backoff shape as the production retry helpers: 11 attempts
+# over ~11.5 s.
+_CLEANUP_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.5, 2.0,
+                         2.5, 3.0)
+
+
+def _cleanup_temp_dir(tmp):
+    """``TemporaryDirectory.cleanup()`` with retry, not error-swallowing.
+
+    On Windows a scanner/indexer briefly holding a just-written
+    state file makes cleanup raise ``PermissionError`` (WinError
+    5/32) even though the tree deletes fine a moment later.
+    Retrying keeps that transient lock from failing an otherwise
+    passing test; a lock that outlasts the window still raises, so
+    a genuinely undeletable tree is never silently ignored (no
+    ``ignore_cleanup_errors``).  ``cleanup()`` is safe to re-call:
+    it re-runs the rmtree while the directory still exists.
+    """
+    for delay in (*_CLEANUP_RETRY_DELAYS, None):
+        try:
+            tmp.cleanup()
+            return
+        except OSError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
 
 # addon-style meta dicts, as a real addon would return them.
 DUNE = {"id": "tt1160419", "type": "movie", "name": "Dune",
@@ -152,8 +183,155 @@ class TestBrowseSearch(unittest.TestCase):
 class TempStateTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(_cleanup_temp_dir, self._tmp)
         self.path = Path(self._tmp.name) / "nested" / "state.json"
+
+
+class TestTempCleanupRetry(unittest.TestCase):
+    def test_cleanup_retries_transient_windows_lock(self):
+        tmp = mock.Mock()
+        tmp.cleanup.side_effect = [
+            PermissionError(32, "file in use"),
+            PermissionError(32, "file in use"),
+            None,
+        ]
+        with mock.patch("time.sleep") as sleep:
+            _cleanup_temp_dir(tmp)  # must not raise
+        self.assertEqual(tmp.cleanup.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_cleanup_final_failure_still_raises(self):
+        # Retry is not ignore-errors: a tree that never unlocks
+        # still fails loudly after the full window.
+        tmp = mock.Mock()
+        tmp.cleanup.side_effect = PermissionError(32, "file in use")
+        with mock.patch("time.sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                _cleanup_temp_dir(tmp)
+        self.assertEqual(tmp.cleanup.call_count,
+                         len(_CLEANUP_RETRY_DELAYS) + 1)
+        self.assertEqual(sleep.call_count, len(_CLEANUP_RETRY_DELAYS))
+
+
+class TestWindowsLockRetry(TempStateTestCase):
+    def test_read_retries_transient_windows_lock(self):
+        # A scanner briefly holding the state file must not brick
+        # loading the library.
+        Library(self.path).add(DUNE)
+        real_read_text = Path.read_text
+        attempts = []
+
+        def flaky(self_path, *args, **kwargs):
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise PermissionError(32, "file in use")
+            return real_read_text(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", flaky), \
+                mock.patch("time.sleep") as sleep:
+            reloaded = Library(self.path)
+        self.assertEqual(names(reloaded.items()), ["Dune"])
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_read_retry_window_is_long_and_final_failure_raises(self):
+        # A lock that never clears still errors (not silently
+        # treated as an empty library), after a window far longer
+        # than the old ~2.7 s replace-only retry.
+        Library(self.path).add(DUNE)
+        attempts = []
+
+        def locked(self_path, *args, **kwargs):
+            attempts.append(1)
+            raise PermissionError(32, "file in use")
+
+        with mock.patch.object(Path, "read_text", locked), \
+                mock.patch("time.sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                Library(self.path)
+        self.assertGreaterEqual(len(attempts), 11)
+        self.assertEqual(sleep.call_count, len(attempts) - 1)
+        self.assertGreater(
+            sum(call.args[0] for call in sleep.call_args_list), 10)
+
+    def test_replace_retries_transient_windows_lock(self):
+        lib = Library(self.path)
+        real_replace = os.replace
+        attempts = []
+
+        def flaky(src, dst):
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise PermissionError(5, "Access is denied")
+            return real_replace(src, dst)
+
+        with mock.patch("torrent_player.catalog.os.replace", flaky), \
+                mock.patch("time.sleep"):
+            lib.add(DUNE)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(names(Library(self.path).items()), ["Dune"])
+
+    def test_replace_exhaustion_retries_tmp_unlink_and_keeps_old(self):
+        # Replace never succeeds: the error propagates, the old
+        # file is intact, and removing the temp file itself
+        # retries past a transient lock instead of leaving a .tmp.
+        lib = Library(self.path)
+        lib.add(DUNE)
+        replace_attempts = []
+        unlink_attempts = []
+        real_unlink = os.unlink
+
+        def locked_replace(src, dst):
+            replace_attempts.append(1)
+            raise PermissionError(32, "file in use")
+
+        def flaky_unlink(path):
+            unlink_attempts.append(1)
+            if len(unlink_attempts) <= 2:
+                raise PermissionError(32, "file in use")
+            return real_unlink(path)
+
+        with mock.patch("torrent_player.catalog.os.replace",
+                        locked_replace), \
+                mock.patch("torrent_player.catalog.os.unlink",
+                           flaky_unlink), \
+                mock.patch("time.sleep"):
+            with self.assertRaises(PermissionError):
+                lib.add(SEVERANCE)
+        self.assertGreaterEqual(len(replace_attempts), 11)
+        self.assertEqual(len(unlink_attempts), 3)
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
+        self.assertEqual(names(Library(self.path).items()), ["Dune"])
+
+    def test_mkdir_and_mkstemp_retry_transient_windows_lock(self):
+        # First save into a not-yet-existing directory: both the
+        # mkdir and the temp-file creation retry a transient lock.
+        lib = Library(self.path)
+        real_mkdir = Path.mkdir
+        real_mkstemp = tempfile.mkstemp
+        mkdir_attempts = []
+        mkstemp_attempts = []
+
+        def flaky_mkdir(self_path, *args, **kwargs):
+            mkdir_attempts.append(1)
+            if len(mkdir_attempts) <= 2:
+                raise PermissionError(5, "Access is denied")
+            return real_mkdir(self_path, *args, **kwargs)
+
+        def flaky_mkstemp(*args, **kwargs):
+            mkstemp_attempts.append(1)
+            if len(mkstemp_attempts) <= 2:
+                raise PermissionError(5, "Access is denied")
+            return real_mkstemp(*args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", flaky_mkdir), \
+                mock.patch("torrent_player.catalog.tempfile.mkstemp",
+                           flaky_mkstemp), \
+                mock.patch("time.sleep"):
+            lib.add(DUNE)
+        self.assertEqual(len(mkdir_attempts), 3)
+        self.assertEqual(len(mkstemp_attempts), 3)
+        self.assertEqual(names(Library(self.path).items()), ["Dune"])
 
 
 class TestLibrary(TempStateTestCase):

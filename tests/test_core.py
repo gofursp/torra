@@ -17,7 +17,8 @@ for _var in ("NO_PROXY", "no_proxy"):
             _hosts.append(_host)
     os.environ[_var] = ",".join(_hosts)
 
-from torrent_player.range_bridge import RangeBridge, parse_range
+from torrent_player.range_bridge import (
+    RangeBridge, make_handler, parse_range)
 from torrent_player.scheduler import PieceScheduler
 from torrent_player.store import MemoryPieceStore
 
@@ -99,7 +100,7 @@ class TestBridgeHTTP(unittest.TestCase):
         try:
             req = urllib.request.Request(
                 url, headers={"Range": "bytes=2048-4095"})
-            with urllib.request.urlopen(req, timeout=5) as r:
+            with urllib.request.urlopen(req, timeout=15) as r:
                 self.assertEqual(r.status, 206)
                 self.assertEqual(
                     r.headers["Content-Range"],
@@ -108,6 +109,27 @@ class TestBridgeHTTP(unittest.TestCase):
         finally:
             bridge.stop()
 
+
+
+class TestBridgeLifecycle(unittest.TestCase):
+    def test_stop_before_start_and_repeated_stop(self):
+        bridge = RangeBridge(filled_store())
+        bridge.stop()  # must not wait for a serve loop that never ran
+        bridge.stop()  # idempotent
+        with self.assertRaises(RuntimeError):
+            bridge.start()
+
+    def test_start_stop_repeated_stop_joins_thread(self):
+        bridge = RangeBridge(filled_store())
+        self.assertEqual(bridge.start(), bridge.url)
+        self.assertEqual(bridge.start(), bridge.url)  # idempotent
+        bridge.stop()
+        self.assertFalse(bridge._thread.is_alive())
+        bridge.stop()  # idempotent
+
+    def test_handler_disables_nagle(self):
+        self.assertTrue(
+            make_handler(filled_store()).disable_nagle_algorithm)
 
 if __name__ == "__main__":
     unittest.main()

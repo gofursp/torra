@@ -123,7 +123,7 @@ def call(base, path, method="GET", body=None, token=None):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         try:
@@ -233,7 +233,7 @@ class ApiWriteTest(unittest.TestCase):
 
     def test_settings_page_renders(self):
         with urllib.request.urlopen(self.base + "/settings",
-                                    timeout=5) as r:
+                                    timeout=15) as r:
             body = r.read().decode("utf-8")
         self.assertIn("Pengaturan", body)
         self.assertIn("Pasang Addon", body)

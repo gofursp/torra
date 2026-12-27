@@ -1,0 +1,256 @@
+name: Release
+
+# Tag-driven release: push a tag like v0.1.0 (must match the version in
+# apps/desktop/src-tauri/tauri.conf.json) and this builds, per OS:
+#   Windows  NSIS installer + WiX MSI
+#   Linux    .deb + AppImage
+#   macOS    .dmg (Apple Silicon; see packaging/README.md for Intel)
+#   Android  release APK + AAB
+# each desktop bundle carrying the PyInstaller torra-server sidecar,
+# then uploads everything as artifacts and attaches it to a GitHub
+# Release. workflow_dispatch runs the same builds without publishing
+# a release (artifacts only) so the pipeline can be rehearsed.
+#
+# Signing is OPTIONAL and secret-driven; with no secrets every build
+# still succeeds unsigned. See packaging/README.md for the secret list.
+
+"on":
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate packaging config
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML (real YAML parse in the validator)
+        run: pip install pyyaml
+      - name: Validate packaging + workflow syntax
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: python packaging/validate_packaging.py
+
+  desktop:
+    name: Desktop bundle (${{ matrix.label }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+            bundles: nsis,msi
+          - os: ubuntu-22.04
+            label: linux-x64
+            bundles: deb,appimage
+          # macos-14 runners are Apple Silicon. There is no reliable
+          # Intel runner anymore, so Intel Macs are not covered; a
+          # universal build would also need a universal2 sidecar.
+          - os: macos-14
+            label: macos-arm64
+            bundles: dmg
+    env:
+      # Optional signing secrets; empty string when unset.
+      WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies (WebKitGTK etc.)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Sidecar first: Tauri resolves externalBin at bundle time and
+      # fails if binaries/torra-server-<triple> is missing.
+      - name: Build torra-server sidecar (PyInstaller)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pyinstaller>=6,<7"
+          python packaging/sidecar/build-sidecar.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      # No package-lock.json committed yet, so `npm install`, not `npm ci`.
+      - name: Install Tauri CLI
+        working-directory: apps/desktop
+        run: npm install
+
+      # --- Optional Windows code signing -------------------------------
+      # Imports the PFX into the runner's user store and exposes its
+      # thumbprint; the build step below injects it into the bundle
+      # config. EV certs on hardware tokens and Azure Trusted Signing
+      # are not supported by this path.
+      - name: Import Windows signing certificate
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE_BASE64 != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "torra-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+          $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $pfx -Force
+          "TORRA_WIN_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+          Write-Host "Imported signing certificate $($cert.Subject)"
+
+      # --- Optional macOS signing + notarization -----------------------
+      # Imports the Developer ID .p12 into a throwaway keychain. Tauri
+      # then signs with APPLE_SIGNING_IDENTITY and notarizes when
+      # APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID are also set.
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE_BASE64 != ''
+        run: |
+          CERT_PATH="$RUNNER_TEMP/torra-signing.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/torra-signing.keychain-db"
+          KEYCHAIN_PWD="${KEYCHAIN_PASSWORD:-torra-ci-keychain}"
+          echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+      # externalBin is injected here instead of living in tauri.conf.json
+      # so local and CI builds without a sidecar keep working.
+      - name: Build + bundle (Linux/macOS)
+        if: runner.os != 'Windows'
+        working-directory: apps/desktop
+        run: |
+          npm run tauri build -- --bundles "${{ matrix.bundles }}" \
+            --config '{"bundle":{"externalBin":["binaries/torra-server"]}}'
+
+      - name: Build + bundle (Windows)
+        if: runner.os == 'Windows'
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $bundle = @{ externalBin = @("binaries/torra-server") }
+          if ($env:TORRA_WIN_THUMBPRINT) {
+            $bundle["windows"] = @{ certificateThumbprint = $env:TORRA_WIN_THUMBPRINT }
+          }
+          $config = @{ bundle = $bundle } | ConvertTo-Json -Depth 5 -Compress
+          npm run tauri build -- --bundles "${{ matrix.bundles }}" --config $config
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload desktop bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: torra-desktop-${{ matrix.label }}
+          if-no-files-found: error
+          path: apps/desktop/src-tauri/target/release/bundle/**/*
+
+  android:
+    name: Android release (APK + AAB)
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      TORRA_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      TORRA_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      TORRA_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # The Gradle wrapper jar is not committed yet (see
+      # apps/android/README.md), so CI installs Gradle 8.9 directly.
+      # The GitHub Ubuntu runner already provides the Android SDK.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # Optional: decode the upload keystore and point the env-driven
+      # signing config in apps/android/app/build.gradle at it. Without
+      # the secret the APK/AAB are produced unsigned.
+      - name: Decode Android keystore
+        if: env.ANDROID_KEYSTORE_BASE64 != ''
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode \
+            > "$RUNNER_TEMP/torra-upload.keystore"
+          echo "TORRA_ANDROID_KEYSTORE=$RUNNER_TEMP/torra-upload.keystore" \
+            >> "$GITHUB_ENV"
+
+      - name: Build release APK + AAB
+        run: gradle -p apps/android assembleRelease bundleRelease --stacktrace
+
+      - name: Upload Android release outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: torra-android-release
+          if-no-files-found: error
+          path: |
+            apps/android/app/build/outputs/apk/release/*.apk
+            apps/android/app/build/outputs/bundle/release/*.aab
+
+  release:
+    name: Publish GitHub Release
+    needs: [desktop, android]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          find dist -type f | sort
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --clobber $(find dist -type f)
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Torra $TAG" --generate-notes $(find dist -type f)
+          fi

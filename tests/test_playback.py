@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import threading
@@ -8,6 +9,16 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# Loopback test servers must bypass any http_proxy from the
+# environment (urllib routes 127.0.0.1 through it unless NO_PROXY
+# lists it; Windows CI images may also set a registry proxy).
+for _var in ("NO_PROXY", "no_proxy"):
+    _hosts = [h for h in os.environ.get(_var, "").split(",") if h]
+    for _host in ("127.0.0.1", "localhost"):
+        if _host not in _hosts:
+            _hosts.append(_host)
+    os.environ[_var] = ",".join(_hosts)
 
 from torrent_player import playback
 from torrent_player.addons import Stream, Subtitle
@@ -460,6 +471,7 @@ class TestDownloadSubtitle(unittest.TestCase):
                 self.wfile.write(payload)
 
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server.daemon_threads = True
         cls.thread = threading.Thread(
             target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -470,6 +482,14 @@ class TestDownloadSubtitle(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+
+    def test_loopback_bypasses_env_proxy(self):
+        env = {"http_proxy": "http://127.0.0.1:9",
+               "https_proxy": "http://127.0.0.1:9",
+               "NO_PROXY": "", "no_proxy": ""}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(
+                download_subtitle(self.base + "/sub.srt"), self.body)
 
     def test_download_ok(self):
         self.assertEqual(download_subtitle(self.base + "/sub.srt"),

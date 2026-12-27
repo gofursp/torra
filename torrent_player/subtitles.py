@@ -205,9 +205,21 @@ def download_subtitle(url: str, timeout: float = 10,
         "Accept": "text/plain, application/x-subrip, text/vtt, */*",
         "User-Agent": "Torra/0.1 (subtitle-download)",
     })
-    opener = urllib.request.build_opener(_HttpOnlyRedirectHandler())
-    with opener.open(req, timeout=timeout) as resp:
-        body = resp.read(max_bytes + 1)
+    handlers: list = [_HttpOnlyRedirectHandler()]
+    if (parts.hostname or "") in ("127.0.0.1", "::1", "localhost"):
+        # Never route loopback through http_proxy / the Windows
+        # registry proxy (urllib does, unless NO_PROXY lists it).
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError:
+        raise
+    except ConnectionError as e:
+        # Raw reset/abort while reading (WinError 10053/10054) is not
+        # wrapped in URLError by urllib; keep the documented type.
+        raise urllib.error.URLError(e) from e
     if len(body) > max_bytes:
         raise ValueError(
             f"subtitle at {url} exceeds {max_bytes} bytes")

@@ -95,7 +95,7 @@ def make_handler(store: PieceStore):
                     break
                 try:
                     self.wfile.write(data)
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:  # incl. WinError 10053 abort
                     return  # player seeked away; demand() already moved
                 pos += len(data)
 
@@ -109,6 +109,9 @@ class RangeBridge:
         self.store = store
         self._server = ThreadingHTTPServer(
             ("127.0.0.1", 0), make_handler(store))
+        # Daemon handler threads: stop() must not block joining a
+        # keep-alive handler whose player has already vanished.
+        self._server.daemon_threads = True
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True)
 

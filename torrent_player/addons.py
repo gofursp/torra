@@ -675,8 +675,18 @@ class AddonClient:
             "Accept": "application/json",
             "User-Agent": self.user_agent,
         })
+        # Loopback addons are reached directly: urllib would otherwise
+        # route 127.0.0.1 through http_proxy / the Windows registry
+        # proxy unless NO_PROXY happens to list it.
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if host in ("127.0.0.1", "::1", "localhost"):
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))
+            open_url = opener.open
+        else:
+            open_url = urllib.request.urlopen
         try:
-            with urllib.request.urlopen(
+            with open_url(
                     req, timeout=timeout or self.timeout) as resp:
                 body = resp.read(self.max_bytes + 1)
         except urllib.error.HTTPError as e:
@@ -685,9 +695,16 @@ class AddonClient:
                 snippet = e.read(4096).decode("utf-8", "replace")
             except Exception:
                 pass
+            finally:
+                e.close()  # release the socket now, not at GC time
             raise AddonHTTPError(e.code, url, snippet.strip()) from e
         except (TimeoutError, socket.timeout) as e:
             raise AddonTimeoutError(f"timeout fetching {url}") from e
+        except ConnectionError as e:
+            # Raw reset/abort while reading (WinError 10053/10054 on
+            # Windows) is not wrapped in URLError by urllib.
+            raise AddonConnectionError(
+                f"cannot reach {url}: {e}") from e
         except urllib.error.URLError as e:
             if isinstance(e.reason, (TimeoutError, socket.timeout)):
                 raise AddonTimeoutError(
@@ -951,8 +968,8 @@ def make_handler(router: AddonRouter):
                 return
             try:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except ConnectionError:
+                pass  # client went away (incl. WinError 10053 abort)
 
     return Handler
 
@@ -965,6 +982,9 @@ class AddonServer:
         self.router = router
         self._server = ThreadingHTTPServer((host, port),
                                            make_handler(router))
+        # Daemon handler threads: server_close() must not block joining
+        # a keep-alive handler whose client has already vanished.
+        self._server.daemon_threads = True
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True)
 

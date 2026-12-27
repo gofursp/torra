@@ -61,6 +61,27 @@ __all__ = [
 FINISHED_THRESHOLD = 0.95
 
 _STORAGE_VERSION = 1
+
+
+def _replace_with_retry(src, dst) -> None:
+    """``os.replace`` with a short retry on ``PermissionError``.
+
+    On Windows, replacing a file that another handle briefly holds
+    open (antivirus/indexer scan, a reader that has not closed yet)
+    fails with WinError 5/32 even though the same call succeeds a
+    moment later; POSIX allows the rename unconditionally.  Retry
+    for up to ~2.7 s before giving up so a transient lock does not
+    lose a state write.
+    """
+    for attempt in range(10):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
 _YEAR_RE = re.compile(r"(?:19|20)\d{2}")
 
 ItemLike = Union["CatalogItem", Mapping]
@@ -404,18 +425,20 @@ class CatalogStorage:
         fd, tmp_name = tempfile.mkstemp(
             dir=str(parent), prefix=self.path.name + ".", suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 json.dump(doc, fh, ensure_ascii=False, indent=2, sort_keys=True)
                 fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp_name, self.path)
+            _replace_with_retry(tmp_name, self.path)
         except BaseException:
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
             raise
+        if os.name == "nt":
+            return  # no directory fsync on Windows
         try:  # make the rename itself durable where the FS supports it
             dir_fd = os.open(str(parent), os.O_RDONLY)
             try:

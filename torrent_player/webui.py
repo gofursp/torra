@@ -642,7 +642,7 @@ def _poster_html(item: Mapping[str, Any]) -> str:
     if item.get("poster"):
         return (f'<img class="poster" src="{_esc(item["poster"])}" '
                 f'alt="" loading="lazy">')
-    hue = sum(f'{item["id"]}{item["title"]}'.encode()) % 360
+    hue = sum(f'{item["id"]}{item["title"]}'.encode("utf-8")) % 360
     initial = _esc((item["title"] or "?")[0].upper())
     return (
         f'<div class="poster poster-placeholder" aria-hidden="true" '
@@ -959,8 +959,8 @@ def make_handler(catalog: Any = None, stream_resolver: Any = None,
                 return
             try:
                 self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # browser navigated away mid-response
+            except ConnectionError:
+                pass  # browser navigated away (incl. WinError 10053)
 
         def _send_html(self, status: int, body: bytes,
                        head_only: bool) -> None:

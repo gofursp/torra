@@ -1,8 +1,10 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -159,6 +161,39 @@ class TestPersistence(TempStateTestCase):
         with self.assertRaises(ValueError):
             TorraState(self.path)
         self.assertEqual(self.path.read_text(encoding="utf-8"), "{not json")
+
+    def test_replace_retries_transient_windows_lock(self):
+        # Windows: os.replace onto a file briefly held open (AV /
+        # indexer scan) raises PermissionError (WinError 5/32) even
+        # though it succeeds a moment later.  The save must retry.
+        state = TorraState(self.path)
+        real_replace = os.replace
+        attempts = []
+
+        def flaky(src, dst):
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise PermissionError(5, "Access is denied")
+            return real_replace(src, dst)
+
+        with mock.patch("torrent_player.state.os.replace", flaky):
+            state.update_settings({"theme": "light"})
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(TorraState(self.path).settings["theme"],
+                         "light")
+
+    def test_non_ascii_roundtrip_regardless_of_locale(self):
+        # State is utf-8 on disk even where the locale encoding is
+        # cp1252 (Windows default): a non-ascii player name and a
+        # non-ascii foreign section survive a save/reload cycle.
+        state = TorraState(self.path)
+        state.update_settings({"player": "Pemutar \u2605 \u00b7 \u2026"})
+        reloaded = TorraState(self.path)
+        self.assertEqual(reloaded.settings["player"],
+                         "Pemutar \u2605 \u00b7 \u2026")
+        raw = self.path.read_bytes()
+        self.assertIn("Pemutar \u2605".encode("utf-8"), raw)
+        self.assertNotIn(b"\r\n", raw)  # no CRLF translation
 
 
 class TestAddons(TempStateTestCase):

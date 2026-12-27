@@ -1,3 +1,4 @@
+import os
 import json
 import sys
 import threading
@@ -7,8 +8,19 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# Loopback test servers must bypass any http_proxy from the
+# environment (urllib routes 127.0.0.1 through it unless NO_PROXY
+# lists it; Windows CI images may also set a registry proxy).
+for _var in ("NO_PROXY", "no_proxy"):
+    _hosts = [h for h in os.environ.get(_var, "").split(",") if h]
+    for _host in ("127.0.0.1", "localhost"):
+        if _host not in _hosts:
+            _hosts.append(_host)
+    os.environ[_var] = ",".join(_hosts)
 
 from torrent_player.addons import (
     AddonClient, AddonConnectionError, AddonHTTPError,
@@ -236,6 +248,17 @@ class ExampleAddonServerCase(unittest.TestCase):
             client.catalog("movie", "unknown-catalog")
         self.assertEqual(cm.exception.status, 404)
 
+    def test_loopback_bypasses_env_proxy(self):
+        # urllib routes 127.0.0.1 through http_proxy unless NO_PROXY
+        # lists it; a local addon must still be reached directly.
+        env = {"http_proxy": "http://127.0.0.1:9",
+               "https_proxy": "http://127.0.0.1:9",
+               "NO_PROXY": "", "no_proxy": ""}
+        with mock.patch.dict(os.environ, env):
+            manifest = AddonClient(self.base, timeout=5).manifest()
+        self.assertEqual(manifest.id,
+                         "org.torra.example.public-domain")
+
     def test_head_and_cors_headers(self):
         req = urllib.request.Request(self.server.manifest_url,
                                      method="HEAD")
@@ -277,6 +300,7 @@ class StubAddon:
 
         self.routes = routes
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True)
         self._thread.start()
@@ -323,7 +347,7 @@ class TestClientValidation(unittest.TestCase):
 
     def test_response_size_cap(self):
         big = json.dumps({"id": "x", "version": "1", "name": "X",
-                          "pad": "y" * 5000}).encode()
+                          "pad": "y" * 5000}).encode("utf-8")
         stub = StubAddon({"/manifest.json": (200, big)})
         self.addCleanup(stub.stop)
         client = AddonClient(stub.base, timeout=5, max_bytes=1024)
@@ -339,7 +363,7 @@ class TestClientValidation(unittest.TestCase):
                 handler.send_header("Content-Length", str(len(body)))
                 handler.end_headers()
                 handler.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 pass
 
         client = self.run_stub({"/manifest.json": slow})

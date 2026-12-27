@@ -10,8 +10,8 @@ mirrored in `tauri.bundle.json` next to this file.
   `%USERPROFILE%\.torra` on install and kills a running
   `torra-server.exe` before uninstall so the sidecar binary is not
   locked. User state in `.torra` survives uninstall on purpose.
-- **WiX** (`.msi`): `en-US`, downgrades refused, WebView2 bootstrapper
-  included (`skipWebviewInstall: false`). `wix-fragment.wxs` is an
+- **WiX** (`.msi`): `en-US`, downgrades refused (`bundle.windows.allowDowngrades: false`),
+  WebView2 bootstrapper included via `webviewInstallMode`. `wix-fragment.wxs` is an
   unwired template for future MSI extras; its header explains how to
   wire it. Do not reference it while its component group is empty —
   that is invalid WiX.

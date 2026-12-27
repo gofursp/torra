@@ -116,7 +116,7 @@ fn load_config(config_file: Option<PathBuf>) -> ShellConfig {
         }
     };
     let host = ui_url.host_str().unwrap_or("127.0.0.1").to_string();
-    let port = ui_url.port_or_known_port().unwrap_or(8765);
+    let port = ui_url.port_or_known_default().unwrap_or(8765);
 
     let manage_server = env_bool("TORRA_MANAGE_SERVER")
         .or_else(|| file_bool("manageServer"))
@@ -1494,7 +1494,9 @@ fn main() {
                 });
             }
             // First-launch deep link: plugin state and/or argv.
-            if let Some(urls) = handle.deep_link().get_current() {
+            // get_current() returns Result<Option<Vec<Url>>> in
+            // tauri-plugin-deep-link 2.x.
+            if let Ok(Some(urls)) = handle.deep_link().get_current() {
                 for url in &urls {
                     handle_deep_link(&handle, &shared, &url.to_string());
                 }

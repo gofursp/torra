@@ -78,9 +78,7 @@
         "type": "downloadBootstrapper"
       },
       "wix": {
-        "allowDowngrades": false,
-        "language": "en-US",
-        "skipWebviewInstall": false
+        "language": "en-US"
       }
     }
   },

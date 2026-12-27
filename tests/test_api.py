@@ -1,3 +1,4 @@
+import os
 import json
 import sys
 import unittest
@@ -7,6 +8,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# Loopback test servers must bypass any http_proxy from the
+# environment (urllib routes 127.0.0.1 through it unless NO_PROXY
+# lists it; Windows CI images may also set a registry proxy).
+for _var in ("NO_PROXY", "no_proxy"):
+    _hosts = [h for h in os.environ.get(_var, "").split(",") if h]
+    for _host in ("127.0.0.1", "localhost"):
+        if _host not in _hosts:
+            _hosts.append(_host)
+    os.environ[_var] = ",".join(_hosts)
 
 from torrent_player.catalog import CatalogService, InMemoryCatalogSource
 from torrent_player.webui import WebUIServer
@@ -104,7 +115,8 @@ ITEMS = [
 
 
 def call(base, path, method="GET", body=None, token=None):
-    data = json.dumps(body).encode() if body is not None else None
+    data = (json.dumps(body).encode("utf-8")
+            if body is not None else None)
     req = urllib.request.Request(base + path, data=data, method=method,
                                  headers={"Content-Type":
                                           "application/json"})
@@ -114,7 +126,10 @@ def call(base, path, method="GET", body=None, token=None):
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        finally:
+            e.close()
 
 
 class ApiWriteTest(unittest.TestCase):
@@ -219,7 +234,7 @@ class ApiWriteTest(unittest.TestCase):
     def test_settings_page_renders(self):
         with urllib.request.urlopen(self.base + "/settings",
                                     timeout=5) as r:
-            body = r.read().decode()
+            body = r.read().decode("utf-8")
         self.assertIn("Pengaturan", body)
         self.assertIn("Pasang Addon", body)
 

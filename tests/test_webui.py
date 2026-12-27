@@ -1,3 +1,4 @@
+import os
 import json
 import sys
 import unittest
@@ -6,6 +7,16 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# Loopback test servers must bypass any http_proxy from the
+# environment (urllib routes 127.0.0.1 through it unless NO_PROXY
+# lists it; Windows CI images may also set a registry proxy).
+for _var in ("NO_PROXY", "no_proxy"):
+    _hosts = [h for h in os.environ.get(_var, "").split(",") if h]
+    for _host in ("127.0.0.1", "localhost"):
+        if _host not in _hosts:
+            _hosts.append(_host)
+    os.environ[_var] = ",".join(_hosts)
 
 from torrent_player.webui import WebUIServer
 
@@ -22,7 +33,10 @@ def fetch(url, method="GET"):
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, r.headers, r.read().decode("utf-8")
     except urllib.error.HTTPError as e:
-        return e.code, e.headers, e.read().decode("utf-8")
+        try:
+            return e.code, e.headers, e.read().decode("utf-8")
+        finally:
+            e.close()
 
 
 class FakeCatalog:

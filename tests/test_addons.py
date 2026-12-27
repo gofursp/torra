@@ -392,7 +392,11 @@ class TestClientValidation(unittest.TestCase):
         stub = StubAddon({})
         base = stub.base
         stub.stop()  # nothing listening now
-        with self.assertRaises(AddonConnectionError):
+        # POSIX refuses instantly; Windows runners may drop the SYN
+        # and surface a connect timeout instead. Both prove the
+        # client reports an unreachable addon, never hangs.
+        with self.assertRaises(
+                (AddonConnectionError, AddonTimeoutError)):
             AddonClient(base, timeout=2).manifest()
         for bad in ("ftp://example.invalid", "not-a-url", ""):
             with self.assertRaises(ValueError, msg=bad):

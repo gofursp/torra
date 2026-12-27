@@ -6,7 +6,7 @@ needs no account and no scraping.  Run it with:
 
     python3 -m torrent_player.example_addon [--port 7000]
 
-then point an AddonClient (or any Stremio-style client) at the
+then point an AddonClient (or any addon-style client) at the
 printed manifest URL.
 
 Stream URLs are placeholders on example.invalid, except Nosferatu,

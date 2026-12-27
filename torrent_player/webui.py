@@ -242,7 +242,7 @@ def _normalize_item(raw: Any, index: int = 0) -> dict[str, Any]:
     poster = _field(raw, "poster", "poster_url")
     stream_url = _field(raw, "stream_url", "stream")
     year = _as_int(_field(raw, "year"))
-    if year is None:  # Stremio-style releaseInfo: "2010" / "2010-2012"
+    if year is None:  # addon-style releaseInfo: "2010" / "2010-2012"
         match = re.search(r"\d{4}", str(
             _field(raw, "releaseInfo", "release_info", default="")))
         year = int(match.group()) if match else None
@@ -616,6 +616,14 @@ _PLAYER_JS = """
       if (now !== last && now > 0) {
         last = now;
         localStorage.setItem(key, String(now));
+        if (now % 10 === 0) {
+          fetch("/api/progress", {method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({item_id: video.dataset.itemId,
+              position_seconds: now,
+              duration_seconds: video.duration || null})})
+            .catch(function () {});
+        }
       }
     });
     video.addEventListener("ended", function () {
@@ -697,6 +705,7 @@ def _page(title: str, body: str, query: str = "",
 <a href="/">Katalog</a>
 <a href="/library">Library</a>
 <a href="/continue">Lanjut Menonton</a>
+<a href="/settings">Pengaturan</a>
 </nav>
 <form id="search-form" action="/" method="get" role="search">
 <input id="search-input" name="q" type="search"
@@ -802,6 +811,85 @@ def _player_page(item: dict[str, Any], stream_url: str | None) -> bytes:
                  script=_PLAYER_JS)
 
 
+_SETTINGS_JS = """
+(function () {
+  function post(url, body, method) {
+    return fetch(url, {method: method || "POST",
+      headers: {"Content-Type": "application/json"},
+      body: body ? JSON.stringify(body) : undefined})
+      .then(function (r) { return r.json().then(function (d) {
+        if (!r.ok) throw new Error(d.error || r.status); return d; }); });
+  }
+  var msg = document.getElementById("settings-msg");
+  function show(t) { if (msg) msg.textContent = t; }
+  var form = document.getElementById("addon-form");
+  if (form) form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var url = document.getElementById("addon-url").value.trim();
+    post("/api/addons", {url: url}).then(function () {
+      location.reload();
+    }).catch(function (err) { show("Gagal: " + err.message); });
+  });
+  document.querySelectorAll("[data-remove-addon]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      post("/api/addons/" + encodeURIComponent(b.dataset.removeAddon),
+           null, "DELETE").then(function () { location.reload(); })
+        .catch(function (err) { show("Gagal: " + err.message); });
+    });
+  });
+  var sform = document.getElementById("settings-form");
+  if (sform) sform.addEventListener("submit", function (e) {
+    e.preventDefault();
+    post("/api/settings", {
+      subtitle_langs: document.getElementById("subtitle-langs").value
+        .split(",").map(function (x) { return x.trim(); })
+        .filter(Boolean),
+      buffer_seconds: parseInt(
+        document.getElementById("buffer-seconds").value, 10),
+      hwdec: document.getElementById("hwdec").checked
+    }, "PUT").then(function () { show("Pengaturan tersimpan."); })
+      .catch(function (err) { show("Gagal: " + err.message); });
+  });
+})();
+""".strip()
+
+
+def _settings_page(app: Any) -> bytes:
+    settings = app.settings()
+    langs = ", ".join(settings.get("subtitle_langs") or [])
+    addon_rows = "".join(
+        f'<li>{_esc(a.get("name") or a.get("id"))} '
+        f'<span class="meta">{_esc(a.get("version") or "")} · '
+        f'{_esc(a.get("url") or a.get("manifest_url") or "")}</span> '
+        f'<button type="button" data-remove-addon="{_esc(a.get("id"))}">'
+        f'Hapus</button></li>'
+        for a in app.addons()) or '<li class="empty">Belum ada addon.</li>'
+    body = f"""
+<h1>Pengaturan</h1>
+<p class="notice" id="settings-msg" role="status"></p>
+<h2>Addon</h2>
+<ul>{addon_rows}</ul>
+<form id="addon-form">
+<input id="addon-url" type="url" required
+ placeholder="https://addon.example/manifest.json"
+ aria-label="URL manifest addon" style="min-width:320px">
+<button type="submit">Pasang Addon</button>
+</form>
+<h2>Pemutaran</h2>
+<form id="settings-form">
+<p><label>Bahasa subtitle (pisah koma)
+<input id="subtitle-langs" value="{_esc(langs)}"></label></p>
+<p><label>Buffer (detik)
+<input id="buffer-seconds" type="number" min="10" max="300"
+ value="{_esc(settings.get("buffer_seconds", 60))}"></label></p>
+<p><label><input id="hwdec" type="checkbox"
+ {"checked" if settings.get("hwdec", True) else ""}>
+ Dekode hardware</label></p>
+<button type="submit">Simpan</button>
+</form>"""
+    return _page("Pengaturan · Torra", body, script=_SETTINGS_JS)
+
+
 def _error_page(status: int, message: str) -> bytes:
     body = (f'<h1>{status}</h1><p>{_esc(message)}</p>'
             f'<p><a class="button" href="/">Kembali ke Katalog</a></p>')
@@ -812,9 +900,23 @@ def _error_page(status: int, message: str) -> bytes:
 # HTTP server
 # ---------------------------------------------------------------------------
 
-def make_handler(catalog: Any = None, stream_resolver: Any = None):
-    """Build a request-handler class bound to a catalog + resolver."""
+def make_handler(catalog: Any = None, stream_resolver: Any = None,
+                 app: Any = None, state: Any = None,
+                 playback_fn: Any = None,
+                 addon_client_factory: Any = None):
+    """Build a request-handler class bound to a catalog + resolver.
+
+    Phase 2: ``app`` (a torrent_player.api.TorraApp) enables the
+    write API; without it one is built around ``state`` (TorraState,
+    in-memory by default), so library/progress/settings/addons/auth
+    endpoints always exist.
+    """
     adapter = _CatalogAdapter(catalog)
+    if app is None:
+        from .api import TorraApp
+        app = TorraApp(catalog, adapter, state=state,
+                       playback_fn=playback_fn,
+                       addon_client_factory=addon_client_factory)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -830,7 +932,7 @@ def make_handler(catalog: Any = None, stream_resolver: Any = None):
             self._dispatch(head_only=True)
 
         def do_POST(self):
-            self._method_not_allowed()
+            self._dispatch_write()
 
         do_PUT = do_DELETE = do_PATCH = do_POST
 
@@ -885,6 +987,105 @@ def make_handler(catalog: Any = None, stream_resolver: Any = None):
                     404, _error_page(404, "Halaman tidak ditemukan."),
                     head_only)
 
+        # -- write API (phase 2) --------------------------------------
+        def _token(self) -> str | None:
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip() or None
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == "torra_session" and value:
+                    return unquote(value)
+            return None
+
+        def _read_json(self) -> dict:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0:
+                return {}
+            if length > 1_000_000:
+                raise ValueError("body too large")
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            if not isinstance(data, dict):
+                raise ValueError("JSON object body required")
+            return data
+
+        def _dispatch_write(self) -> None:
+            from .api import ApiError
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = parse_qs(parsed.query)
+            method = self.command
+            try:
+                body = self._read_json() if method in (
+                    "POST", "PUT", "PATCH") else {}
+                # Auth endpoints are open; everything else needs a
+                # session only once an account exists.
+                if not path.startswith("/api/auth/"):
+                    app.require_auth(self._token())
+                status, payload, extra = self._write_route(
+                    method, path, query, body)
+                body_bytes = json.dumps(
+                    payload, ensure_ascii=False).encode("utf-8")
+                self._send(status, body_bytes,
+                           "application/json; charset=utf-8",
+                           extra=extra)
+            except ApiError as exc:
+                self._send_json(exc.status, {"error": str(exc)}, False)
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error": str(exc)}, False)
+            except Exception:
+                self._send_json(500, {"error": "internal error"}, False)
+
+        def _write_route(self, method, path, query, body):
+            from .api import ApiError
+            q = lambda name: (query.get(name) or [None])[0]
+            if path == "/api/library" and method == "POST":
+                return 201, app.add_library(body), None
+            if path.startswith("/api/library/") and method == "DELETE":
+                item_id = unquote(path[len("/api/library/"):])
+                if not app.remove_library(item_id, type=q("type")):
+                    raise ApiError(404, "library entry not found")
+                return 200, {"removed": item_id}, None
+            if path == "/api/progress" and method == "POST":
+                return 200, app.set_progress(body), None
+            if path.startswith("/api/progress/") and method == "DELETE":
+                item_id = unquote(path[len("/api/progress/"):])
+                if not app.remove_progress(item_id, type=q("type")):
+                    raise ApiError(404, "progress entry not found")
+                return 200, {"removed": item_id}, None
+            if path == "/api/settings" and method in (
+                    "POST", "PUT", "PATCH"):
+                return 200, {"settings": app.update_settings(body)}, None
+            if path == "/api/addons" and method == "POST":
+                return 201, {"addon": app.install_addon(body)}, None
+            if path.startswith("/api/addons/") and method == "DELETE":
+                addon_id = unquote(path[len("/api/addons/"):])
+                if not app.remove_addon(addon_id):
+                    raise ApiError(404, "addon not found")
+                return 200, {"removed": addon_id}, None
+            if path == "/api/auth/register" and method == "POST":
+                return 201, {"user": app.register(body)}, None
+            if path == "/api/auth/login" and method == "POST":
+                token = app.login(body)
+                cookie = (f"torra_session={quote(token, safe='')}; "
+                          "Path=/; HttpOnly; SameSite=Lax")
+                return 200, {"token": token}, {"Set-Cookie": cookie}
+            if path == "/api/auth/logout" and method == "POST":
+                app.logout(self._token())
+                return 200, {"ok": True}, {
+                    "Set-Cookie": "torra_session=; Path=/; Max-Age=0"}
+            if path == "/api/play" and method == "POST":
+                return 200, app.play(body), None
+            if path == "/api/play/stop" and method == "POST":
+                return 200, {"stopped": app.stop_playback()}, None
+            if path == "/api/sync" and method == "POST":
+                return 200, {"bundle": app.import_bundle(body)}, None
+            raise ApiError(404, "not found")
+
         # -- routing -------------------------------------------------
         def _dispatch(self, head_only: bool) -> None:
             parsed = urlparse(self.path)
@@ -932,13 +1133,34 @@ def make_handler(catalog: Any = None, stream_resolver: Any = None):
                                       "items": items,
                                       "count": len(items)}, head_only)
             elif path == "/api/library":
-                items = adapter.library()
+                items = app.library_items()
                 self._send_json(200, {"items": items,
                                       "count": len(items)}, head_only)
             elif path == "/api/continue":
-                items = adapter.continue_watching()
+                items = app.continue_items()
                 self._send_json(200, {"items": items,
                                       "count": len(items)}, head_only)
+            elif path == "/api/settings":
+                self._send_json(200, {"settings": app.settings()},
+                                head_only)
+            elif path == "/api/addons":
+                addons = app.addons()
+                self._send_json(200, {"addons": addons,
+                                      "count": len(addons)}, head_only)
+            elif path == "/api/auth/me":
+                self._send_json(200, {"user": app.me(self._token())},
+                                head_only)
+            elif path == "/api/sync":
+                self._send_json(200, {"bundle": app.export_bundle()},
+                                head_only)
+            elif path.startswith("/api/subtitles/"):
+                rest = path[len("/api/subtitles/"):]
+                type_, _, item_id = rest.partition("/")
+                subs = app.subtitles(unquote(type_), unquote(item_id))
+                self._send_json(200, {"subtitles": subs,
+                                      "count": len(subs)}, head_only)
+            elif path == "/settings":
+                self._send_html(200, _settings_page(app), head_only)
             elif path.startswith("/api/item/"):
                 item = adapter.get(unquote(path[len("/api/item/"):]))
                 if item is None:
@@ -979,6 +1201,9 @@ class WebUIServer:
                  stream_resolver: Any = None, *,
                  range_bridge: Any = None,
                  stream_url: str | None = None,
+                 state: Any = None, app: Any = None,
+                 playback_fn: Any = None,
+                 addon_client_factory: Any = None,
                  host: str = "127.0.0.1", port: int = 0):
         resolver = stream_resolver
         if resolver is None:
@@ -986,8 +1211,12 @@ class WebUIServer:
         if resolver is None:
             resolver = stream_url
         self.host = host
+        self.app = app
         self._server = ThreadingHTTPServer(
-            (host, port), make_handler(catalog, resolver))
+            (host, port), make_handler(
+                catalog, resolver, app=app, state=state,
+                playback_fn=playback_fn,
+                addon_client_factory=addon_client_factory))
         self._server.daemon_threads = True
         self._thread: threading.Thread | None = None
 

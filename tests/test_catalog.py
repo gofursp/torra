@@ -14,7 +14,7 @@ from torrent_player.catalog import (
     Library,
 )
 
-# Stremio-style meta dicts, as a real addon would return them.
+# addon-style meta dicts, as a real addon would return them.
 DUNE = {"id": "tt1160419", "type": "movie", "name": "Dune",
         "poster": "https://img/dune.jpg", "releaseInfo": "2021",
         "genres": ["Sci-Fi", "Adventure"]}
@@ -67,7 +67,7 @@ def names(items):
 
 
 class TestCatalogItem(unittest.TestCase):
-    def test_normalizes_stremio_dict(self):
+    def test_normalizes_addon_dict(self):
         item = CatalogItem.from_dict(SEVERANCE)
         self.assertEqual(item.year, 2022)               # releaseInfo range
         self.assertEqual(item.genres, ("Drama", "Sci-Fi"))  # singular genre

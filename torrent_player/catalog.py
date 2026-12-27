@@ -2,13 +2,13 @@
 
 This module is deliberately dependency-free and UI-free. Content comes
 from *addon sources* behind a tiny interface (see :class:`CatalogSource`),
-so a real Stremio-style addon client, a local fake, or an in-memory list
+so a real addon-style addon client, a local fake, or an in-memory list
 are interchangeable. User state (library + continue watching) persists to
 one local JSON file, written atomically (temp file in the same directory,
 fsync, ``os.replace``) so a crash mid-write never corrupts the old state.
 
 Item model is consistent everywhere — sources may hand back
-:class:`CatalogItem` objects or plain dicts (Stremio-style meta dicts are
+:class:`CatalogItem` objects or plain dicts (addon-style meta dicts are
 understood: ``releaseInfo`` for year, singular ``genre``, ``title`` for
 name); everything leaving this module is a ``CatalogItem`` with
 ``id, type, name, poster, year, genres``.
@@ -140,7 +140,7 @@ class CatalogItem:
 
     @classmethod
     def from_dict(cls, data: ItemLike) -> "CatalogItem":
-        """Build from a dict (ours or Stremio-style meta) or pass through."""
+        """Build from a dict (ours or addon-style meta) or pass through."""
         if isinstance(data, CatalogItem):
             return data
         if not isinstance(data, Mapping):

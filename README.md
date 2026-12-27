@@ -1,15 +1,18 @@
 # Torra
 
-**Torra** — a fast, lightweight streaming player in the spirit of
-Stremio: catalog, addons, and instant torrent playback, without
+**Torra** — a fast, lightweight streaming player with catalog, addons, and instant torrent playback, without
 Electron and without transcoding.
 
-This repository currently contains the playback core prototype:
-efficient torrent streaming with deadline piece scheduling. Goal:
-playback starts in 1–3 s and never stalls again as long as swarm
-speed exceeds the video bitrate. (Literal zero-buffer is impossible:
-the first piece must arrive before the first frame.) Catalog and
-addon layers are on the roadmap below.
+Goal: playback starts in 1–3 s and never stalls again as long as
+swarm speed exceeds the video bitrate. (Literal zero-buffer is
+impossible: the first piece must arrive before the first frame.)
+
+Phase 2 adds the application layer on top of the playback core:
+catalog browse/search, library + continue watching, an addon
+protocol client/server, subtitle aggregation, settings + addon
+management, optional local accounts with sync bundles, and a web
+UI with a write API — all stdlib-only Python, persisted to one
+local JSON state file.
 
 ## Architecture
 
@@ -55,9 +58,40 @@ magnet ──> libtorrent ──> MemoryPieceStore (RAM, zero disk writes)
 ## Usage
 
 ```sh
+# Play a magnet end to end (needs the optional runtime deps):
 sudo apt install python3-libtorrent mpv
 python3 -m torrent_player.cli "magnet:?xt=urn:btih:..." [--file-index N]
+                     [--subtitle URL ...]
+
+# Web UI + write API (no optional deps needed):
+python3 -m torrent_player.cli serve [--port 8765]
+                     [--state ~/.torra/state.json]
 ```
+
+Without libtorrent/mpv the play path fails fast with a clear
+`DependencyError` naming what is missing and the install command;
+catalog, library, settings, addons, accounts, and subtitles work
+regardless.
+
+### Write API (phase 2)
+
+| Endpoint | Effect |
+|---|---|
+| `POST /api/library` `{item_id, favorite}` | add to library |
+| `DELETE /api/library/{id}` | remove from library |
+| `POST /api/progress` `{item_id, position_seconds, duration_seconds}` | record progress (>95% = finished) |
+| `DELETE /api/progress/{id}` | clear progress |
+| `GET/PUT /api/settings` | subtitle langs, buffer, hwdec, player, theme |
+| `GET/POST /api/addons`, `DELETE /api/addons/{id}` | install/remove addon by manifest URL (`torra://` install links accepted) |
+| `GET /api/subtitles/{type}/{id}` | subtitles aggregated from installed addons |
+| `POST /api/play` `{magnet\|stream\|url}` | start playback (503 when deps missing) |
+| `POST /api/auth/register\|login\|logout`, `GET /api/auth/me` | optional local account |
+| `GET/POST /api/sync` | export/import settings+addons bundle (no secrets) |
+
+Writes are open while no account exists; once one is registered
+they require the session token (`Authorization: Bearer` or cookie).
+The player page reports progress to the server every 10 s, so
+continue-watching survives across browsers/devices on the LAN.
 
 ## Tests
 
@@ -65,16 +99,12 @@ python3 -m torrent_player.cli "magnet:?xt=urn:btih:..." [--file-index N]
 python3 -m unittest discover -s tests -v
 ```
 
-Core tests need no libtorrent/mpv: scheduler plan shape, seek window,
-range parsing, blocking store reads, and an end-to-end HTTP 206 range
-request through the bridge.
+Tests need no libtorrent/mpv: scheduler, range bridge, catalog,
+addon protocol, state/accounts, playback orchestration (fake
+engine/bridge/player), subtitles, and the write API end to end.
 
 ## Roadmap
 
-- Catalog layer: browse/search movies and series with metadata
-  (Stremio-style home screen, library, continue watching)
-- Addon system: installable content sources that feed the catalog
-  and resolve streams, isolated from the playback core
 - Peer scoring / fast disconnect of slow peers
 - Web-seed (HTTP) parallel fallback
 - BitTorrent v2 hybrid magnets

@@ -1,6 +1,6 @@
 """Local HTTP range bridge: translates player range requests into
 piece demand. The player sees a slow local server, never an error,
-while pieces are fetched. This is the core Stremio-style trick.
+while pieces are fetched. This is the core addon-style trick.
 """
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
-"""Stremio-style addon protocol: models, client, and local server.
+"""addon-style addon protocol: models, client, and local server.
 
 An addon is a plain HTTP JSON service.  The contract (same shape as
-Stremio's addon protocol, so existing addons are close to compatible):
+the addon protocol, so existing addons are close to compatible):
 
     GET /manifest.json                          -> Manifest
     GET /catalog/{type}/{id}.json               -> {"metas": [Meta, ...]}
@@ -635,7 +635,7 @@ class AddonClient:
 
     ``base_url`` may be the addon root (``https://host/addon``) or
     its manifest URL (``https://host/addon/manifest.json``); the
-    ``stremio://`` install form is accepted too.  Every response is
+    ``torra://`` install form is accepted too.  Every response is
     size-capped, JSON-parsed, and validated into models; failures
     raise an :class:`AddonError` subclass, never a bare urllib error.
     """
@@ -644,8 +644,8 @@ class AddonClient:
                  user_agent: str = "Torra/0.1 (addon-client)",
                  max_bytes: int = 10 * 1024 * 1024):
         url = base_url.strip()
-        if url.startswith("stremio://"):
-            url = "https://" + url[len("stremio://"):]
+        if url.startswith("torra://"):
+            url = "https://" + url[len("torra://"):]
         if url.endswith("/manifest.json"):
             url = url[:-len("/manifest.json")]
         url = url.rstrip("/")
@@ -666,8 +666,8 @@ class AddonClient:
 
     @property
     def transport_url(self) -> str:
-        """Install link form: stremio://host/.../manifest.json."""
-        return "stremio://" + self.manifest_url.split("://", 1)[1]
+        """Install link form: torra://host/.../manifest.json."""
+        return "torra://" + self.manifest_url.split("://", 1)[1]
 
     def _get_json(self, path: str, timeout: float | None = None) -> dict:
         url = self.base_url + path

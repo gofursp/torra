@@ -196,7 +196,7 @@ class ExampleAddonServerCase(unittest.TestCase):
             self.assertFalse(manifest.supports(
                 "stream", "movie", "tt0063350"))
         self.assertTrue(self.client().transport_url.startswith(
-            "stremio://127.0.0.1:"))
+            "torra://127.0.0.1:"))
 
     def test_catalog_search_genre_skip(self):
         client = self.client()
@@ -355,13 +355,13 @@ class TestClientValidation(unittest.TestCase):
         for bad in ("ftp://example.invalid", "not-a-url", ""):
             with self.assertRaises(ValueError, msg=bad):
                 AddonClient(bad)
-        # stremio:// install form is accepted and normalized.
-        client = AddonClient("stremio://example.invalid/addon/"
+        # torra:// install form is accepted and normalized.
+        client = AddonClient("torra://example.invalid/addon/"
                              "manifest.json")
         self.assertEqual(client.manifest_url,
                          "https://example.invalid/addon/manifest.json")
         self.assertEqual(client.transport_url,
-                         "stremio://example.invalid/addon/manifest.json")
+                         "torra://example.invalid/addon/manifest.json")
 
 
 if __name__ == "__main__":

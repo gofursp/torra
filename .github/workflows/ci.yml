@@ -42,7 +42,7 @@ jobs:
             artifact: torra-desktop-linux
           - os: windows-latest
             artifact: torra-desktop-windows
-          - os: macos-14
+          - os: macos-latest
             artifact: torra-desktop-macos
     defaults:
       run:

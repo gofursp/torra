@@ -1,0 +1,49 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'app.torra.android'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'app.torra.android'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+
+        // Default address of the local Torra web UI as seen from the
+        // Android emulator (10.0.2.2 is the host machine). On a real
+        // device use `adb reverse tcp:8765 tcp:8765` and pass
+        // http://127.0.0.1:8765/ via the `torra_ui_url` intent extra,
+        // or change this value. See apps/android/README.md.
+        buildConfigField 'String', 'TORRA_UI_URL', '"http://10.0.2.2:8765/"'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+}
+
+dependencies {
+    // No runtime dependencies yet: the shell is a plain Activity +
+    // WebView showing the local Torra web UI.
+    //
+    // Next stage (native playback, see README):
+    //   implementation 'androidx.media3:media3-exoplayer:1.4.1'
+    //   implementation 'androidx.media3:media3-ui:1.4.1'
+    // plus libtorrent as a native (NDK/JNI) library per ABI.
+}

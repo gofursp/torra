@@ -1,0 +1,5 @@
+// Top-level build file. Plugin versions are declared here and applied
+// in module build files. Requires Gradle 8.9+ and JDK 17 (see README).
+plugins {
+    id 'com.android.application' version '8.7.3' apply false
+}

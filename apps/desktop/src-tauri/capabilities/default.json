@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Default capability for the Torra main window. The local web UI gets no Tauri IPC access yet; add explicit permissions (and a remote-URL scope) here when a native bridge is introduced.","identifier":"default","permissions":["core:default"],"windows":["main"]}

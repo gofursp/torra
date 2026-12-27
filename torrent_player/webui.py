@@ -1,0 +1,1045 @@
+"""Torra desktop web UI: a lightweight local catalog/player front end.
+
+Stdlib only (``http.server``), inline HTML/CSS/JS, no framework and no
+CDN. The UI talks to a *catalog* through a small duck-typed interface
+injected by the caller, so the future catalog/addon layer can plug in
+without this module knowing where metadata comes from:
+
+    class MyCatalog:
+        def catalog(self):            # required (or pass a list)
+            return [{"id": "sintel", "title": "Sintel", ...}, ...]
+        def search(self, query): ...          # optional
+        def library(self): ...                # optional
+        def continue_watching(self): ...      # optional
+        def get(self, item_id): ...           # optional
+
+Only ``catalog()`` is required: ``search``/``library``/
+``continue_watching``/``get`` fall back to filtering the catalog
+(search text, ``in_library`` flag, ``progress`` in 0..1, id lookup).
+A plain list of item dicts (or a callable returning one) also works.
+Items may be mappings or objects with matching attributes; unknown
+fields are dropped before anything reaches HTML/JSON.
+
+The adapter also speaks the ``torrent_player.catalog`` shapes, so a
+``CatalogService`` can be injected as-is: ``browse()`` instead of
+``catalog()``, and ``library``/``continue_watching`` as section
+objects whose ``entries()`` wrap items with flags/progress.
+
+Playback is a plain ``<video>`` element whose ``src`` is the stream
+URL resolved per item. Inject the range bridge (any object with a
+``url`` attribute, e.g. ``range_bridge.RangeBridge``), a callable
+``stream_resolver(item_id) -> url``, or a fixed ``stream_url``
+string (``{id}`` is substituted). Without a resolver the item's own
+``stream_url`` field is used; if there is none the player page says
+so instead of pointing the video element at a dead URL.
+
+Run standalone with sample data:
+
+    python3 -m torrent_player.webui [--host 127.0.0.1] [--port 8765]
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import re
+import threading
+from collections.abc import Iterable, Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Protocol
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+__all__ = [
+    "Catalog",
+    "SAMPLE_ITEMS",
+    "SampleCatalog",
+    "WebUIServer",
+    "make_handler",
+    "main",
+]
+
+
+# ---------------------------------------------------------------------------
+# Catalog interface + sample data
+# ---------------------------------------------------------------------------
+
+class Catalog(Protocol):
+    """The catalog interface the UI consumes (see module docstring).
+
+    Only ``catalog`` is required in practice; the rest have fallbacks.
+    """
+
+    def catalog(self) -> Iterable[Mapping[str, Any]]:
+        ...
+
+    def search(self, query: str) -> Iterable[Mapping[str, Any]]:
+        ...
+
+    def library(self) -> Iterable[Mapping[str, Any]]:
+        ...
+
+    def continue_watching(self) -> Iterable[Mapping[str, Any]]:
+        ...
+
+    def get(self, item_id: str) -> Mapping[str, Any] | None:
+        ...
+
+
+# Open movies / public-domain titles, poster-less on purpose: the UI
+# renders a generated gradient poster so nothing is fetched from a CDN.
+SAMPLE_ITEMS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "sintel",
+        "title": "Sintel",
+        "type": "movie",
+        "year": 2010,
+        "genres": ["Fantasy", "Adventure"],
+        "rating": 7.4,
+        "runtime": 15,
+        "overview": "Seorang gadis muda berkelana mencari naga yang "
+                    "pernah ia selamatkan.",
+        "in_library": True,
+        "progress": 0.42,
+    },
+    {
+        "id": "big-buck-bunny",
+        "title": "Big Buck Bunny",
+        "type": "movie",
+        "year": 2008,
+        "genres": ["Animation", "Comedy"],
+        "rating": 6.9,
+        "runtime": 10,
+        "overview": "Kelinci raksasa yang baik hati membalas tiga "
+                    "pengganggu hutan.",
+        "in_library": True,
+    },
+    {
+        "id": "tears-of-steel",
+        "title": "Tears of Steel",
+        "type": "movie",
+        "year": 2012,
+        "genres": ["Sci-Fi"],
+        "rating": 6.6,
+        "runtime": 12,
+        "overview": "Empat puluh tahun setelah insiden di Amsterdam, "
+                    "sekelompok ilmuwan mencoba mengubah masa lalu.",
+        "progress": 0.78,
+    },
+    {
+        "id": "elephants-dream",
+        "title": "Elephants Dream",
+        "type": "movie",
+        "year": 2006,
+        "genres": ["Animation", "Sci-Fi"],
+        "rating": 6.5,
+        "runtime": 11,
+        "overview": "Dua penjelajah menyusuri mesin tak berujung "
+                    "yang aneh dan hidup.",
+    },
+    {
+        "id": "cosmos-laundromat",
+        "title": "Cosmos Laundromat",
+        "type": "movie",
+        "year": 2015,
+        "genres": ["Animation", "Drama"],
+        "rating": 7.0,
+        "runtime": 12,
+        "overview": "Seorang pria putus asa ditawari hidup-hidup "
+                    "alternatif oleh penjual misterius.",
+        "in_library": True,
+    },
+    {
+        "id": "night-of-the-living-dead",
+        "title": "Night of the Living Dead",
+        "type": "movie",
+        "year": 1968,
+        "genres": ["Horror"],
+        "rating": 7.8,
+        "runtime": 96,
+        "overview": "Orang-orang asing berlindung di rumah pertanian "
+                    "dari gerombolan mayat hidup.",
+    },
+)
+
+
+def _field(raw: Any, *names: str, default: Any = None) -> Any:
+    for name in names:
+        if isinstance(raw, Mapping):
+            if name in raw and raw[name] is not None:
+                return raw[name]
+        elif hasattr(raw, name):
+            value = getattr(raw, name)
+            if value is not None:
+                return value
+    return default
+
+
+def _as_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slug(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug or "item"
+
+
+def _normalize_item(raw: Any, index: int = 0) -> dict[str, Any]:
+    """Coerce a catalog entry into the fixed shape the UI/JSON expose."""
+    nested = _field(raw, "item")
+    if nested is not None and _field(nested, "id", "title", "name"):
+        # Library/continue entry wrapping an item: normalize the item,
+        # then overlay the entry's flags / progress.
+        item = _normalize_item(nested, index)
+        progress = _as_float(_field(raw, "progress"))
+        if progress is None:
+            position = _as_float(_field(raw, "position_seconds"))
+            duration = _as_float(_field(raw, "duration_seconds"))
+            if position is not None and duration:
+                progress = position / duration
+        if progress is not None:
+            if progress > 1.0:
+                progress = progress / 100.0
+            item["progress"] = min(1.0, max(0.0, progress))
+        if _field(raw, "watchlist") or _field(raw, "favorite"):
+            item["in_library"] = True
+        return item
+
+    title = str(_field(raw, "title", "name", default="") or "").strip()
+    if not title:
+        title = "Tanpa judul"
+    item_id = _field(raw, "id", "item_id")
+    item_id = str(item_id).strip() if item_id else f"{_slug(title)}-{index}"
+
+    kind = str(_field(raw, "type", "media_type", default="movie")
+               or "movie").strip().lower()
+    kind = {"film": "movie", "tv": "series", "show": "series"}.get(kind, kind)
+
+    genres_raw = _field(raw, "genres", "genre", default=[])
+    if isinstance(genres_raw, str):
+        genres = [g.strip() for g in genres_raw.split(",") if g.strip()]
+    elif isinstance(genres_raw, Iterable):
+        genres = [str(g).strip() for g in genres_raw if str(g).strip()]
+    else:
+        genres = []
+
+    progress = _as_float(_field(raw, "progress"))
+    if progress is None:
+        progress = 0.0
+    elif progress > 1.0:  # tolerate percent (0..100)
+        progress = progress / 100.0
+    progress = min(1.0, max(0.0, progress))
+
+    poster = _field(raw, "poster", "poster_url")
+    stream_url = _field(raw, "stream_url", "stream")
+    year = _as_int(_field(raw, "year"))
+    if year is None:  # Stremio-style releaseInfo: "2010" / "2010-2012"
+        match = re.search(r"\d{4}", str(
+            _field(raw, "releaseInfo", "release_info", default="")))
+        year = int(match.group()) if match else None
+    return {
+        "id": item_id,
+        "title": title,
+        "type": kind,
+        "year": year,
+        "poster": str(poster).strip() or None if poster else None,
+        "overview": str(_field(raw, "overview", "description",
+                                default="") or "").strip(),
+        "genres": genres,
+        "rating": _as_float(_field(raw, "rating", "imdbRating",
+                                    "imdb_rating")),
+        "runtime": _as_int(_field(raw, "runtime")),
+        "stream_url": (str(stream_url).strip() or None
+                       if stream_url else None),
+        "in_library": bool(_field(raw, "in_library", "library",
+                                   default=False)),
+        "progress": progress,
+    }
+
+
+def _normalize_items(raw_items: Any) -> list[dict[str, Any]]:
+    if raw_items is None:
+        return []
+    if isinstance(raw_items, Mapping):  # {"items": [...]} envelope
+        raw_items = raw_items.get("items", [])
+    return [_normalize_item(raw, i) for i, raw in enumerate(raw_items)]
+
+
+def _filter_items(items: list[dict[str, Any]],
+                  query: str) -> list[dict[str, Any]]:
+    needle = query.strip().lower()
+    if not needle:
+        return list(items)
+    out = []
+    for item in items:
+        haystack = " ".join([
+            item["title"], item["type"], item["overview"],
+            " ".join(item["genres"]),
+            str(item["year"] or ""),
+        ]).lower()
+        if needle in haystack:
+            out.append(item)
+    return out
+
+
+class SampleCatalog:
+    """Default catalog: bundled sample data, full interface."""
+
+    def __init__(self, items: Iterable[Mapping[str, Any]] = SAMPLE_ITEMS):
+        self._items = _normalize_items(list(items))
+
+    def catalog(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._items]
+
+    def search(self, query: str) -> list[dict[str, Any]]:
+        return _filter_items(self.catalog(), query)
+
+    def library(self) -> list[dict[str, Any]]:
+        return [item for item in self.catalog() if item["in_library"]]
+
+    def continue_watching(self) -> list[dict[str, Any]]:
+        return [item for item in self.catalog()
+                if 0.0 < item["progress"] < 1.0]
+
+    def get(self, item_id: str) -> dict[str, Any] | None:
+        for item in self._items:
+            if item["id"] == item_id:
+                return dict(item)
+        return None
+
+
+class _CatalogAdapter:
+    """Duck-typing shim: any catalog-ish source -> normalized lists."""
+
+    def __init__(self, source: Any):
+        self._source = SampleCatalog() if source is None else source
+
+    def _method(self, *names: str) -> Callable[..., Any] | None:
+        if isinstance(self._source, (Mapping, list, tuple)):
+            return None
+        for name in names:
+            method = getattr(self._source, name, None)
+            if callable(method):
+                return method
+        return None
+
+    def _section(self, *names: str) -> list[dict[str, Any]] | None:
+        """A library/continue section: method, section object with
+        ``entries()``/``items()``, or a plain iterable attribute."""
+        if isinstance(self._source, (Mapping, list, tuple)):
+            return None
+        for name in names:
+            section = getattr(self._source, name, None)
+            if section is None:
+                continue
+            if callable(section):
+                return _normalize_items(section())
+            for accessor in ("entries", "items"):
+                method = getattr(section, accessor, None)
+                if callable(method):
+                    return _normalize_items(method())
+            if isinstance(section, Iterable):
+                return _normalize_items(section)
+        return None
+
+    def catalog(self) -> list[dict[str, Any]]:
+        method = self._method("catalog", "browse", "list_items",
+                              "items", "all_items")
+        if method is not None:
+            return _normalize_items(method())
+        if callable(self._source):
+            return _normalize_items(self._source())
+        return _normalize_items(self._source)
+
+    def search(self, query: str) -> list[dict[str, Any]]:
+        if not query.strip():
+            return self.catalog()
+        method = self._method("search")
+        if method is not None:
+            return _normalize_items(method(query))
+        return _filter_items(self.catalog(), query)
+
+    def library(self) -> list[dict[str, Any]]:
+        items = self._section("library", "list_library")
+        if items is not None:
+            for item in items:
+                item["in_library"] = True
+            return items
+        return [item for item in self.catalog() if item["in_library"]]
+
+    def continue_watching(self) -> list[dict[str, Any]]:
+        items = self._section("continue_watching", "continue_items",
+                              "continue_list")
+        if items is not None:
+            return items
+        return [item for item in self.catalog()
+                if 0.0 < item["progress"] < 1.0]
+
+    def get(self, item_id: str) -> dict[str, Any] | None:
+        method = self._method("get", "get_item", "detail")
+        if method is not None:
+            raw = method(item_id)
+            return _normalize_item(raw) if raw is not None else None
+        # Catalog first, then library/continue (an item may live only
+        # there, e.g. removed from the catalog source since saving).
+        for items in (self.catalog(), self.library(),
+                      self.continue_watching()):
+            for item in items:
+                if item["id"] == item_id:
+                    return item
+        return None
+
+
+def _resolve_stream(resolver: Any,
+                    item: Mapping[str, Any]) -> str | None:
+    """Stream URL for an item from the injected resolver/bridge."""
+    url: Any = None
+    if resolver is None:
+        url = None
+    elif isinstance(resolver, str):
+        url = resolver.replace("{id}", quote(str(item["id"]), safe=""))
+    elif isinstance(resolver, Mapping):
+        url = resolver.get(item["id"])
+    elif callable(resolver):
+        url = resolver(item["id"])
+    else:  # range bridge or similar: object with a ``url`` attribute
+        url = getattr(resolver, "url", None)
+    if url:
+        return str(url)
+    own = item.get("stream_url")
+    return str(own) if own else None
+
+
+# ---------------------------------------------------------------------------
+# HTML rendering (inline CSS/JS, dark, responsive, no external assets)
+# ---------------------------------------------------------------------------
+
+_CSS = """
+:root{color-scheme:dark;--bg:#0b0e14;--surface:#151a24;--surface2:#1c2331;
+--text:#e8ecf3;--muted:#9aa7ba;--border:#263042;--accent:#7c5cff;
+--accent-text:#fff;--radius:14px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:inherit;text-decoration:none}
+a:focus-visible,button:focus-visible,input:focus-visible{
+outline:2px solid var(--accent);outline-offset:2px}
+.container{max-width:1200px;margin:0 auto;padding:0 24px 48px}
+header{position:sticky;top:0;z-index:10;background:rgba(11,14,20,.92);
+backdrop-filter:blur(8px);border-bottom:1px solid var(--border)}
+.header-inner{max-width:1200px;margin:0 auto;padding:12px 24px;
+display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+.brand{font-size:24px;font-weight:800;letter-spacing:.5px}
+.brand span{color:var(--accent)}
+nav{display:flex;gap:16px}
+nav a{color:var(--muted);font-weight:600}
+nav a:hover{color:var(--text)}
+#search-form{display:flex;gap:8px;margin-left:auto;flex:0 1 360px}
+#search-input{flex:1;min-width:0;background:var(--surface);
+border:1px solid var(--border);border-radius:10px;color:var(--text);
+padding:9px 12px;font:inherit}
+#search-form button,.button{background:var(--accent);
+color:var(--accent-text);border:0;border-radius:10px;padding:9px 18px;
+font:inherit;font-weight:700;cursor:pointer;display:inline-block}
+#search-form button:hover,.button:hover{filter:brightness(1.12)}
+h1{font-size:30px;margin:28px 0 4px}
+h2{font-size:20px;margin:32px 0 14px}
+.subtitle,.meta{color:var(--muted)}
+.meta{font-size:14px}
+.grid{display:grid;gap:18px;
+grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}
+.row{display:grid;gap:18px;grid-auto-flow:column;
+grid-auto-columns:minmax(150px,180px);overflow-x:auto;padding-bottom:8px}
+.card{background:var(--surface);border:1px solid var(--border);
+border-radius:var(--radius);overflow:hidden;display:block;
+transition:transform .15s ease,border-color .15s ease}
+.card:hover{transform:translateY(-3px);border-color:var(--accent)}
+.poster{aspect-ratio:2/3;width:100%;object-fit:cover;display:block;
+background:var(--surface2)}
+.poster-placeholder{display:flex;align-items:center;justify-content:center;
+font-size:56px;font-weight:800;color:rgba(255,255,255,.85)}
+.card-body{padding:12px 14px 14px}
+.card-title{font-weight:700;margin:0 0 2px;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.progress{height:5px;background:var(--surface2);border-radius:3px;
+margin-top:10px;overflow:hidden}
+.progress>div{height:100%;background:var(--accent)}
+.detail{display:grid;grid-template-columns:240px 1fr;gap:28px;
+margin-top:24px;align-items:start}
+.detail .poster{border-radius:var(--radius);border:1px solid var(--border)}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.chip{border:1px solid var(--border);border-radius:999px;
+padding:2px 12px;font-size:13px;color:var(--muted)}
+.back{color:var(--muted);font-weight:600;display:inline-block;
+margin-top:24px}
+.back:hover{color:var(--text)}
+video{width:100%;aspect-ratio:16/9;background:#000;display:block;
+border-radius:var(--radius);margin-top:16px}
+.notice{background:var(--surface);border:1px solid var(--border);
+border-radius:10px;padding:12px 16px;color:var(--muted)}
+.empty{color:var(--muted);padding:24px 0}
+footer{border-top:1px solid var(--border);color:var(--muted);
+font-size:13px;padding:18px 24px;text-align:center}
+@media (max-width:640px){
+ .container,.header-inner{padding-left:16px;padding-right:16px}
+ #search-form{order:3;flex-basis:100%;margin-left:0}
+ .grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr))}
+ .detail{grid-template-columns:1fr}
+ .detail .poster{max-width:220px}
+ h1{font-size:24px}}
+@media (prefers-reduced-motion:reduce){.card{transition:none}}
+""".strip()
+
+_JS = """
+(function () {
+  var form = document.getElementById("search-form");
+  var input = document.getElementById("search-input");
+  var grid = document.getElementById("catalog-grid");
+  if (!form || !input || !grid) return;
+  var count = document.getElementById("result-count");
+  var heading = document.getElementById("page-heading");
+  var sections = document.querySelectorAll("[data-home-section]");
+  var seq = 0, timer = null;
+
+  function hue(text) {
+    var h = 0;
+    for (var i = 0; i < text.length; i++) h = (h + text.charCodeAt(i)) % 360;
+    return h;
+  }
+  function meta(item) {
+    var parts = [];
+    if (item.year) parts.push(item.year);
+    parts.push(item.type === "series" ? "Serial" : "Film");
+    if (item.rating) parts.push("\\u2605 " + Number(item.rating).toFixed(1));
+    return parts.join(" \\u00b7 ");
+  }
+  function card(item) {
+    var a = document.createElement("a");
+    a.className = "card";
+    a.href = "/item/" + encodeURIComponent(item.id);
+    if (item.poster) {
+      var img = document.createElement("img");
+      img.className = "poster"; img.src = item.poster;
+      img.alt = ""; img.loading = "lazy";
+      a.appendChild(img);
+    } else {
+      var ph = document.createElement("div");
+      var h = hue(String(item.id) + item.title);
+      ph.className = "poster poster-placeholder";
+      ph.setAttribute("aria-hidden", "true");
+      ph.style.background = "linear-gradient(150deg,hsl(" + h +
+        ",55%,32%),hsl(" + ((h + 60) % 360) + ",55%,16%))";
+      ph.textContent = (item.title || "?").charAt(0).toUpperCase();
+      a.appendChild(ph);
+    }
+    var body = document.createElement("div");
+    body.className = "card-body";
+    var title = document.createElement("p");
+    title.className = "card-title"; title.textContent = item.title;
+    var m = document.createElement("p");
+    m.className = "meta"; m.textContent = meta(item);
+    body.appendChild(title); body.appendChild(m);
+    if (item.progress > 0) {
+      var bar = document.createElement("div");
+      bar.className = "progress";
+      var fill = document.createElement("div");
+      fill.style.width = Math.round(item.progress * 100) + "%";
+      bar.appendChild(fill); body.appendChild(bar);
+    }
+    a.appendChild(body);
+    return a;
+  }
+  function render(items, query) {
+    grid.replaceChildren.apply(grid, items.map(card));
+    if (!items.length) {
+      var empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "Tidak ada hasil untuk pencarian ini.";
+      grid.appendChild(empty);
+    }
+    if (count) count.textContent = items.length + " judul";
+    if (heading) heading.textContent = query
+      ? "Hasil pencarian \\u201c" + query + "\\u201d" : "Katalog";
+    sections.forEach(function (s) { s.hidden = Boolean(query); });
+  }
+  function run(query) {
+    var mine = ++seq;
+    var url = query ? "/api/search?q=" + encodeURIComponent(query)
+                    : "/api/catalog";
+    fetch(url).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (data) {
+      if (mine !== seq) return;
+      render(data.items || [], query);
+      history.replaceState(null, "",
+        query ? "/?q=" + encodeURIComponent(query) : "/");
+    }).catch(function () {
+      if (mine === seq && count)
+        count.textContent = "Gagal memuat katalog.";
+    });
+  }
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    run(input.value.trim());
+  });
+  input.addEventListener("input", function () {
+    clearTimeout(timer);
+    timer = setTimeout(function () { run(input.value.trim()); }, 250);
+  });
+})();
+""".strip()
+
+_PLAYER_JS = """
+(function () {
+  var video = document.querySelector("video[data-item-id]");
+  if (!video || !video.getAttribute("src")) return;
+  var key = "torra-progress-" + video.dataset.itemId;
+  var last = -1;
+  try {
+    video.addEventListener("loadedmetadata", function () {
+      var saved = parseFloat(localStorage.getItem(key) || "0");
+      if (saved > 5 && saved < video.duration - 5)
+        video.currentTime = saved;
+    });
+    video.addEventListener("timeupdate", function () {
+      var now = Math.floor(video.currentTime);
+      if (now !== last && now > 0) {
+        last = now;
+        localStorage.setItem(key, String(now));
+      }
+    });
+    video.addEventListener("ended", function () {
+      localStorage.removeItem(key);
+    });
+  } catch (e) { /* localStorage unavailable: playback still works */ }
+})();
+""".strip()
+
+
+def _esc(value: Any) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _poster_html(item: Mapping[str, Any]) -> str:
+    if item.get("poster"):
+        return (f'<img class="poster" src="{_esc(item["poster"])}" '
+                f'alt="" loading="lazy">')
+    hue = sum(f'{item["id"]}{item["title"]}'.encode()) % 360
+    initial = _esc((item["title"] or "?")[0].upper())
+    return (
+        f'<div class="poster poster-placeholder" aria-hidden="true" '
+        f'style="background:linear-gradient(150deg,'
+        f'hsl({hue},55%,32%),hsl({(hue + 60) % 360},55%,16%))">'
+        f'{initial}</div>')
+
+
+def _meta_text(item: Mapping[str, Any]) -> str:
+    parts = []
+    if item.get("year"):
+        parts.append(str(item["year"]))
+    parts.append("Serial" if item.get("type") == "series" else "Film")
+    if item.get("rating"):
+        parts.append(f'★ {item["rating"]:.1f}')
+    if item.get("runtime"):
+        parts.append(f'{item["runtime"]} mnt')
+    return " · ".join(parts)
+
+
+def _card_html(item: Mapping[str, Any]) -> str:
+    progress = ""
+    if item.get("progress"):
+        pct = round(item["progress"] * 100)
+        progress = (f'<div class="progress" role="progressbar" '
+                    f'aria-valuenow="{pct}" aria-valuemin="0" '
+                    f'aria-valuemax="100"><div style="width:{pct}%">'
+                    f'</div></div>')
+    return (
+        f'<a class="card" href="/item/{quote(item["id"], safe="")}">'
+        f'{_poster_html(item)}'
+        f'<div class="card-body">'
+        f'<p class="card-title">{_esc(item["title"])}</p>'
+        f'<p class="meta">{_esc(_meta_text(item))}</p>'
+        f'{progress}</div></a>')
+
+
+def _grid_html(items: list[dict[str, Any]], empty: str) -> str:
+    if not items:
+        return f'<div id="catalog-grid"><p class="empty">{_esc(empty)}</p></div>'
+    cards = "".join(_card_html(item) for item in items)
+    return f'<div id="catalog-grid" class="grid">{cards}</div>'
+
+
+def _page(title: str, body: str, query: str = "",
+          script: str = _JS) -> bytes:
+    document = f"""<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{_esc(title)}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%237c5cff'/%3E%3Ctext x='50' y='68' font-size='58' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3ET%3C/text%3E%3C/svg%3E">
+<style>{_CSS}</style>
+</head>
+<body>
+<header><div class="header-inner">
+<a class="brand" href="/">Torra<span>.</span></a>
+<nav>
+<a href="/">Katalog</a>
+<a href="/library">Library</a>
+<a href="/continue">Lanjut Menonton</a>
+</nav>
+<form id="search-form" action="/" method="get" role="search">
+<input id="search-input" name="q" type="search"
+ placeholder="Cari film atau serial…" value="{_esc(query)}"
+ aria-label="Cari judul">
+<button type="submit">Cari</button>
+</form>
+</div></header>
+<main class="container">
+{body}
+</main>
+<footer>Torra — pemutar streaming lokal yang ringan</footer>
+<script>{script}</script>
+</body>
+</html>"""
+    return document.encode("utf-8")
+
+
+def _home_page(catalog: _CatalogAdapter, query: str) -> bytes:
+    if query:
+        items = catalog.search(query)
+        body = (
+            f'<h1 id="page-heading">Hasil pencarian '
+            f'&ldquo;{_esc(query)}&rdquo;</h1>'
+            f'<p class="subtitle" id="result-count">{len(items)} judul</p>'
+            + _grid_html(items, "Tidak ada hasil untuk pencarian ini."))
+        return _page(f"Pencarian {query} · Torra", body, query=query)
+
+    items = catalog.catalog()
+    sections = [
+        '<h1 id="page-heading">Katalog</h1>',
+        f'<p class="subtitle" id="result-count">{len(items)} judul</p>',
+    ]
+    continue_items = catalog.continue_watching()
+    if continue_items:
+        cards = "".join(_card_html(item) for item in continue_items)
+        sections.append(
+            f'<section data-home-section><h2>Lanjut Menonton</h2>'
+            f'<div class="row">{cards}</div></section>')
+    library_items = catalog.library()
+    if library_items:
+        cards = "".join(_card_html(item) for item in library_items)
+        sections.append(
+            f'<section data-home-section><h2>Library</h2>'
+            f'<div class="row">{cards}</div></section>')
+    sections.append(
+        '<h2>Semua Judul</h2>'
+        + _grid_html(items, "Katalog masih kosong."))
+    return _page("Torra", "".join(sections))
+
+
+def _list_page(title: str, items: list[dict[str, Any]],
+               empty: str) -> bytes:
+    body = (f'<h1 id="page-heading">{_esc(title)}</h1>'
+            f'<p class="subtitle" id="result-count">'
+            f'{len(items)} judul</p>'
+            + _grid_html(items, empty))
+    return _page(f"{title} · Torra", body)
+
+
+def _detail_page(item: dict[str, Any]) -> bytes:
+    chips = "".join(f'<span class="chip">{_esc(g)}</span>'
+                    for g in item["genres"])
+    progress = ""
+    if item["progress"]:
+        pct = round(item["progress"] * 100)
+        progress = (f'<p class="meta">Sudah ditonton {pct}%</p>'
+                    f'<div class="progress"><div '
+                    f'style="width:{pct}%"></div></div>')
+    body = f"""
+<a class="back" href="/">&larr; Katalog</a>
+<div class="detail">
+{_poster_html(item)}
+<div>
+<h1>{_esc(item["title"])}</h1>
+<p class="meta">{_esc(_meta_text(item))}</p>
+<div class="chips">{chips}</div>
+<p>{_esc(item["overview"] or "Belum ada sinopsis.")}</p>
+{progress}
+<p><a class="button" href="/watch/{quote(item["id"], safe="")}">&#9654; Putar</a></p>
+</div>
+</div>"""
+    return _page(f'{item["title"]} · Torra', body)
+
+
+def _player_page(item: dict[str, Any], stream_url: str | None) -> bytes:
+    src = f' src="{_esc(stream_url)}"' if stream_url else ""
+    poster = (f' poster="{_esc(item["poster"])}"'
+              if item.get("poster") else "")
+    notice = "" if stream_url else (
+        '<p class="notice">Stream belum tersedia untuk judul ini. '
+        'Hubungkan range bridge atau resolver stream untuk '
+        'memutarnya.</p>')
+    body = f"""
+<a class="back" href="/item/{quote(item["id"], safe="")}">&larr; {_esc(item["title"])}</a>
+<h1>{_esc(item["title"])}</h1>
+<p class="meta">{_esc(_meta_text(item))}</p>
+<video controls preload="metadata" playsinline{src}{poster}
+ data-item-id="{_esc(item["id"])}"></video>
+{notice}
+<p>{_esc(item["overview"])}</p>"""
+    return _page(f'Putar {item["title"]} · Torra', body,
+                 script=_PLAYER_JS)
+
+
+def _error_page(status: int, message: str) -> bytes:
+    body = (f'<h1>{status}</h1><p>{_esc(message)}</p>'
+            f'<p><a class="button" href="/">Kembali ke Katalog</a></p>')
+    return _page(f"{status} · Torra", body, script="")
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------
+
+def make_handler(catalog: Any = None, stream_resolver: Any = None):
+    """Build a request-handler class bound to a catalog + resolver."""
+    adapter = _CatalogAdapter(catalog)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "TorraUI/0.1"
+
+        def log_message(self, *args):  # keep stdout clean
+            pass
+
+        def do_GET(self):
+            self._dispatch(head_only=False)
+
+        def do_HEAD(self):
+            self._dispatch(head_only=True)
+
+        def do_POST(self):
+            self._method_not_allowed()
+
+        do_PUT = do_DELETE = do_PATCH = do_POST
+
+        # -- plumbing ------------------------------------------------
+        def _send(self, status: int, body: bytes, content_type: str,
+                  head_only: bool = False,
+                  extra: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data: http: https:; "
+                "media-src 'self' http: https: blob:; "
+                "style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                "base-uri 'none'; form-action 'self'")
+            for name, value in (extra or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            if head_only or not body:
+                return
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # browser navigated away mid-response
+
+        def _send_html(self, status: int, body: bytes,
+                       head_only: bool) -> None:
+            self._send(status, body, "text/html; charset=utf-8",
+                       head_only)
+
+        def _send_json(self, status: int, payload: Any,
+                       head_only: bool) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send(status, body, "application/json; charset=utf-8",
+                       head_only)
+
+        def _method_not_allowed(self) -> None:
+            body = json.dumps(
+                {"error": "method not allowed"}).encode("utf-8")
+            self._send(405, body, "application/json; charset=utf-8",
+                       extra={"Allow": "GET, HEAD"})
+
+        def _not_found(self, path: str, head_only: bool) -> None:
+            if path.startswith("/api/"):
+                self._send_json(404, {"error": "not found"}, head_only)
+            else:
+                self._send_html(
+                    404, _error_page(404, "Halaman tidak ditemukan."),
+                    head_only)
+
+        # -- routing -------------------------------------------------
+        def _dispatch(self, head_only: bool) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if len(path) > 1 and path.endswith("/"):
+                path = path.rstrip("/")
+            query = parse_qs(parsed.query)
+            try:
+                self._route(path, query, head_only)
+            except Exception:  # catalog/resolver failure: no leak
+                if path.startswith("/api/"):
+                    self._send_json(500, {"error": "internal error"},
+                                    head_only)
+                else:
+                    self._send_html(
+                        500, _error_page(
+                            500, "Terjadi kesalahan di server lokal."),
+                        head_only)
+
+        def _route(self, path: str, query: dict[str, list[str]],
+                   head_only: bool) -> None:
+            if path in ("/", "/index.html", "/search"):
+                q = (query.get("q") or query.get("search") or [""])[0]
+                self._send_html(200, _home_page(adapter, q.strip()),
+                                head_only)
+            elif path == "/library":
+                self._send_html(200, _list_page(
+                    "Library", adapter.library(),
+                    "Library masih kosong."), head_only)
+            elif path == "/continue":
+                self._send_html(200, _list_page(
+                    "Lanjut Menonton", adapter.continue_watching(),
+                    "Belum ada tontonan yang belum selesai."),
+                    head_only)
+            elif path == "/favicon.ico":
+                self._send(204, b"", "image/x-icon", head_only)
+            elif path == "/api/catalog":
+                items = adapter.catalog()
+                self._send_json(200, {"items": items,
+                                      "count": len(items)}, head_only)
+            elif path == "/api/search":
+                q = (query.get("q") or query.get("search") or [""])[0]
+                items = adapter.search(q.strip())
+                self._send_json(200, {"query": q.strip(),
+                                      "items": items,
+                                      "count": len(items)}, head_only)
+            elif path == "/api/library":
+                items = adapter.library()
+                self._send_json(200, {"items": items,
+                                      "count": len(items)}, head_only)
+            elif path == "/api/continue":
+                items = adapter.continue_watching()
+                self._send_json(200, {"items": items,
+                                      "count": len(items)}, head_only)
+            elif path.startswith("/api/item/"):
+                item = adapter.get(unquote(path[len("/api/item/"):]))
+                if item is None:
+                    self._not_found(path, head_only)
+                else:
+                    self._send_json(200, {"item": item}, head_only)
+            elif path.startswith("/item/"):
+                item = adapter.get(unquote(path[len("/item/"):]))
+                if item is None:
+                    self._not_found(path, head_only)
+                else:
+                    self._send_html(200, _detail_page(item), head_only)
+            elif path.startswith("/watch/"):
+                item = adapter.get(unquote(path[len("/watch/"):]))
+                if item is None:
+                    self._not_found(path, head_only)
+                else:
+                    stream_url = _resolve_stream(stream_resolver, item)
+                    self._send_html(
+                        200, _player_page(item, stream_url), head_only)
+            else:
+                self._not_found(path, head_only)
+
+    return Handler
+
+
+class WebUIServer:
+    """Serves the Torra web UI on 127.0.0.1 (ephemeral port default).
+
+    ``catalog``: catalog object / list of items / callable; defaults
+    to :class:`SampleCatalog`. Stream source, in priority order:
+    ``stream_resolver`` (callable, mapping, URL template, or bridge),
+    ``range_bridge`` (object with ``url``), ``stream_url`` (string,
+    ``{id}`` substituted).
+    """
+
+    def __init__(self, catalog: Any = None,
+                 stream_resolver: Any = None, *,
+                 range_bridge: Any = None,
+                 stream_url: str | None = None,
+                 host: str = "127.0.0.1", port: int = 0):
+        resolver = stream_resolver
+        if resolver is None:
+            resolver = range_bridge
+        if resolver is None:
+            resolver = stream_url
+        self.host = host
+        self._server = ThreadingHTTPServer(
+            (host, port), make_handler(catalog, resolver))
+        self._server.daemon_threads = True
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        host = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
+        port = self._server.server_address[1]
+        return f"http://{host}:{port}/"
+
+    def start(self) -> str:
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.05}, daemon=True)
+            self._thread.start()
+        return self.url
+
+    def stop(self) -> None:
+        if self._thread is not None:
+            self._server.shutdown()
+            self._thread = None
+        self._server.server_close()
+
+    def serve_forever(self) -> None:
+        try:
+            self._server.serve_forever()
+        finally:
+            self._server.server_close()
+
+    def __enter__(self) -> "WebUIServer":
+        self.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="torra-webui",
+        description="Torra desktop web UI (sample catalog).")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args(argv)
+
+    server = WebUIServer(host=args.host, port=args.port)
+    print(f"Torra UI: {server.url} (Ctrl+C untuk berhenti)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

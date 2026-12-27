@@ -1,0 +1,21 @@
+[package]
+name = "torra-desktop"
+version = "0.1.0"
+description = "Torra desktop shell (Tauri 2): opens the local Torra web UI in a native window"
+authors = ["Torra contributors"]
+edition = "2021"
+license = "MIT"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[features]
+# This feature is used for production builds where `devUrl` is not used.
+# DO NOT REMOVE it; the Tauri CLI enables it automatically for `tauri build`.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

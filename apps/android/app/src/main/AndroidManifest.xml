@@ -1,10 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- The shell loads the local Torra web UI; the torrent engine
-         itself will need INTERNET for peers in the native stage. -->
+    <!-- Catalog WebView (local UI) + native player streams; the
+         torrent engine itself will need INTERNET for peers. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- PlaybackService runs in the foreground while playing so
+         streaming survives backgrounding, with a media notification
+         as its control surface. FOREGROUND_SERVICE_MEDIA_PLAYBACK is
+         required on Android 14+ for the mediaPlayback service type;
+         POST_NOTIFICATIONS (Android 13+) is requested at runtime by
+         PlayerActivity. WAKE_LOCK backs ExoPlayer's network wake mode. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:allowBackup="true"
@@ -14,16 +25,67 @@
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false">
 
+        <!-- Catalog WebView. Player deep links / stream extras sent
+             here are forwarded to PlayerActivity by MainActivity. -->
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Full-screen native player. Exported for the deep links:
+               torra://play?url=<encoded stream url>&title=...
+               torra://magnet?uri=<encoded magnet uri>
+               magnet:?xt=...            (raw magnet VIEW intent)
+             A magnet without a resolved stream URL is received and
+             reported, not played: the native torrent engine that
+             would resolve it is not wired up yet. -->
+        <activity
+            android:name=".PlayerActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:exported="true"
+            android:label="@string/player_label"
+            android:launchMode="singleTop"
+            android:resizeableActivity="true"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/PlayerTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="play"
+                    android:scheme="torra" />
+                <data
+                    android:host="magnet"
+                    android:scheme="torra" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="magnet" />
+            </intent-filter>
+        </activity>
+
+        <!-- Media3 session service: owns ExoPlayer, posts the media
+             notification, and runs in the foreground (mediaPlayback)
+             while playback is ongoing. -->
+        <service
+            android:name=".PlaybackService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.session.MediaButtonReceiver" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

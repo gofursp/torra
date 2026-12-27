@@ -1,0 +1,1 @@
+{"$comment":"Linux bundle fragment. Canonical copy lives in apps/desktop/src-tauri/tauri.conf.json (bundle.linux); packaging/validate_packaging.py fails if the two drift.","bundle":{"linux":{"appimage":{"bundleMediaFramework":false},"deb":{"depends":["libwebkit2gtk-4.1-0","libgtk-3-0","libayatana-appindicator3-1","librsvg2-2"],"section":"video"}}}}

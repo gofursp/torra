@@ -2,6 +2,22 @@ plugins {
     id 'com.android.application'
 }
 
+// Optional release signing, env-driven only (CI secrets; never commit
+// a keystore or passwords). When any variable is missing the release
+// build stays unsigned (app-release-unsigned.apk / unsigned .aab),
+// which is fine for testing but cannot be uploaded to Play.
+//   TORRA_ANDROID_KEYSTORE           path to the keystore file
+//   TORRA_ANDROID_KEYSTORE_PASSWORD  keystore password
+//   TORRA_ANDROID_KEY_ALIAS          key alias
+//   TORRA_ANDROID_KEY_PASSWORD       key password
+def torraKeystore = System.getenv('TORRA_ANDROID_KEYSTORE')
+def torraKeystorePassword = System.getenv('TORRA_ANDROID_KEYSTORE_PASSWORD')
+def torraKeyAlias = System.getenv('TORRA_ANDROID_KEY_ALIAS')
+def torraKeyPassword = System.getenv('TORRA_ANDROID_KEY_PASSWORD')
+def torraHasReleaseSigning = torraKeystore && torraKeystorePassword &&
+        torraKeyAlias && torraKeyPassword &&
+        file(torraKeystore).exists()
+
 android {
     namespace 'app.torra.android'
     compileSdk 34
@@ -10,8 +26,8 @@ android {
         applicationId 'app.torra.android'
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName '0.1.0'
+        versionCode 2
+        versionName '0.2.0'
 
         // Default address of the local Torra web UI as seen from the
         // Android emulator (10.0.2.2 is the host machine). On a real
@@ -21,10 +37,24 @@ android {
         buildConfigField 'String', 'TORRA_UI_URL', '"http://10.0.2.2:8765/"'
     }
 
+    signingConfigs {
+        if (torraHasReleaseSigning) {
+            release {
+                storeFile file(torraKeystore)
+                storePassword torraKeystorePassword
+                keyAlias torraKeyAlias
+                keyPassword torraKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (torraHasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
@@ -39,11 +69,15 @@ android {
 }
 
 dependencies {
-    // No runtime dependencies yet: the shell is a plain Activity +
-    // WebView showing the local Torra web UI.
+    // Native player (Media3, stable 1.4.x): ExoPlayer engine, the
+    // PlayerView UI, and the MediaSession/MediaController layer that
+    // lets PlaybackService own playback in the foreground with a
+    // media notification. The catalog stays a plain Activity + WebView.
     //
-    // Next stage (native playback, see README):
-    //   implementation 'androidx.media3:media3-exoplayer:1.4.1'
-    //   implementation 'androidx.media3:media3-ui:1.4.1'
-    // plus libtorrent as a native (NDK/JNI) library per ABI.
+    // Still missing (see README): libtorrent as a native (NDK/JNI)
+    // library per ABI, resolving magnet URIs into stream URLs (custom
+    // DataSource or local range-bridge HTTP) for ExoPlayer to open.
+    implementation 'androidx.media3:media3-exoplayer:1.4.1'
+    implementation 'androidx.media3:media3-ui:1.4.1'
+    implementation 'androidx.media3:media3-session:1.4.1'
 }

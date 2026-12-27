@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  TEMPLATE, not wired yet. The MSI is currently produced entirely from
+  bundle.windows.wix in tauri.conf.json (language en-US, WebView2
+  bootstrapper included). Wire this fragment only when the MSI needs
+  something the Tauri config cannot express (extra files, registry
+  keys, shortcuts), by adding to bundle.windows.wix:
+
+    "fragmentPaths": ["../../../packaging/windows/wix-fragment.wxs"],
+    "componentGroupRefs": ["TorraExtraComponents"]
+
+  and replacing the placeholder component below with real content.
+  An empty ComponentGroup is not valid WiX, which is why this file is
+  not referenced until it carries a real component.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <ComponentGroup Id="TorraExtraComponents">
+      <!-- Example (uncomment + adapt):
+      <Component Id="TorraStateDir" Directory="INSTALLDIR" Guid="PUT-A-STABLE-GUID-HERE">
+        <CreateFolder />
+      </Component>
+      -->
+    </ComponentGroup>
+  </Fragment>
+</Wix>

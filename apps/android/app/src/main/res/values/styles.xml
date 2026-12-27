@@ -1,9 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Platform theme only: no AppCompat dependency in this scaffold. -->
+    <!-- Platform themes only: no AppCompat dependency in this shell. -->
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#101418</item>
         <item name="android:statusBarColor">#101418</item>
         <item name="android:navigationBarColor">#101418</item>
+    </style>
+
+    <!-- Full-screen video: black chrome, immersive bars are hidden at
+         runtime by PlayerActivity. -->
+    <style name="PlayerTheme" parent="android:Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
     </style>
 </resources>

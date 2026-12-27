@@ -1,3 +1,7 @@
 node_modules/
 src-tauri/target/
 src-tauri/gen/
+# Sidecar server binaries are build inputs placed by packaging/CI
+# (torra-server-<target-triple>[.exe]); never commit them.
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep

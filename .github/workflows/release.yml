@@ -58,10 +58,11 @@ jobs:
           - os: ubuntu-22.04
             label: linux-x64
             bundles: deb,appimage
-          # macos-14 runners are Apple Silicon. There is no reliable
+          # macos-latest runners are Apple Silicon (arm64), the
+          # same runner ci.yml builds on. There is no reliable
           # Intel runner anymore, so Intel Macs are not covered; a
           # universal build would also need a universal2 sidecar.
-          - os: macos-14
+          - os: macos-latest
             label: macos-arm64
             bundles: dmg
     env:
@@ -78,6 +79,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Icons are not committed (binary); generate placeholders for
+      # any that are missing so bundling does not fail. Real icons
+      # are never overwritten.
+      - name: Generate placeholder icons if missing
+        shell: bash
+        run: python3 apps/desktop/scripts/generate-placeholder-icons.py || python apps/desktop/scripts/generate-placeholder-icons.py
+
       - name: Install Linux system dependencies (WebKitGTK etc.)
         if: runner.os == 'Linux'
         run: |
@@ -88,6 +96,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      # Vendor artifacts (pinned libtorrent wheel + mpv binary) are
+      # fetched and SHA-256-verified against
+      # packaging/vendor/manifest.json before the sidecar build, so
+      # PyInstaller freezes them in. Fail-closed: a hash mismatch
+      # fails the job. Linux bundles libtorrent only (no official
+      # standalone mpv artifact exists; see the manifest).
+      - name: Fetch vendor artifacts (libtorrent + mpv, pinned)
+        run: >-
+          python packaging/vendor/fetch-vendor.py
+          --platform ${{ matrix.label }}
+
+      - name: Verify vendor dist matches manifest
+        run: >-
+          python packaging/vendor/fetch-vendor.py --check
+          --platform ${{ matrix.label }}
 
       # Sidecar first: Tauri resolves externalBin at bundle time and
       # fails if binaries/torra-server-<triple> is missing.

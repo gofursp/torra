@@ -132,6 +132,27 @@ copy is present, and giving the install command for this OS;
 catalog, library, settings, addons, accounts, and subtitles work
 regardless.
 
+### Catalog & streams
+
+The catalog is never empty out of the box. On first start Torra
+seeds two public, key-free addons (removable in Settings; removal
+is remembered): **Cinemeta** for movie/series metadata (poster,
+IMDb rating, year, synopsis, popular rows, title search) and
+**Torrentio** for torrent sources. Clicking a title opens its
+detail page and immediately searches stream addons **by IMDb ID**
+(the exact key torrent indexers match on, not the title text);
+sources are listed with quality, seeders, and size, sorted by
+seeders, and clicking one plays it through the normal playback
+path. Series show an episode picker first.
+
+Optionally, paste your own free **TMDB API key** in Settings to
+make TMDB the metadata provider instead (trending rows, search,
+poster/rating/synopsis, IMDb ID per title). TMDB has no keyless
+tier -- its API answers 401 without a key -- so with the field
+empty the keyless Cinemeta catalog above is used, and if TMDB
+fails the catalog falls back to it with the error shown. There is
+no free IMDb API; IMDb IDs come from the metadata provider.
+
 ### Write API (phase 2)
 
 | Endpoint | Effect |
@@ -140,7 +161,8 @@ regardless.
 | `DELETE /api/library/{id}` | remove from library |
 | `POST /api/progress` `{item_id, position_seconds, duration_seconds}` | record progress (>95% = finished) |
 | `DELETE /api/progress/{id}` | clear progress |
-| `GET/PUT /api/settings` | subtitle langs, buffer, hwdec, player, theme |
+| `GET/PUT /api/settings` | subtitle langs, buffer, hwdec, player, theme, `tmdb_api_key` |
+| `GET /api/streams/{type}/{imdb_id}` | torrent sources for a title/episode, seeders-sorted |
 | `GET/POST /api/addons`, `DELETE /api/addons/{id}` | install/remove addon by manifest URL (`torra://` install links accepted) |
 | `GET /api/subtitles/{type}/{id}` | subtitles aggregated from installed addons |
 | `POST /api/play` `{magnet\|stream\|url}` | start playback (503 when deps missing) |

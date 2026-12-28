@@ -197,6 +197,10 @@ class CatalogItem:
     poster: Optional[str] = None
     year: Optional[int] = None
     genres: tuple[str, ...] = ()
+    rating: Optional[float] = None
+    overview: Optional[str] = None
+    runtime: Optional[str] = None
+    imdb_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         item_id = str(self.id).strip() if self.id is not None else ""
@@ -214,6 +218,23 @@ class CatalogItem:
         object.__setattr__(self, "poster", poster or None)
         object.__setattr__(self, "year", _parse_year(self.year))
         object.__setattr__(self, "genres", _normalize_genres(self.genres))
+        rating = self.rating
+        if isinstance(rating, bool):
+            rating = None
+        elif rating is not None:
+            try:
+                rating = float(rating)
+            except (TypeError, ValueError):
+                rating = None
+        object.__setattr__(self, "rating", rating)
+        overview = str(self.overview).strip() if self.overview else None
+        object.__setattr__(self, "overview", overview or None)
+        runtime = str(self.runtime).strip() if self.runtime else None
+        object.__setattr__(self, "runtime", runtime or None)
+        imdb = str(self.imdb_id).strip() if self.imdb_id else None
+        if imdb is None and item_id.startswith("tt"):
+            imdb = item_id.split(":")[0]
+        object.__setattr__(self, "imdb_id", imdb or None)
 
     @property
     def key(self) -> tuple[str, str]:
@@ -235,6 +256,11 @@ class CatalogItem:
             poster=data.get("poster") or data.get("poster_url"),
             year=year,
             genres=genres if genres is not None else (),
+            rating=data.get("rating", data.get("imdbRating",
+                                                data.get("imdb_rating"))),
+            overview=data.get("overview") or data.get("description"),
+            runtime=data.get("runtime"),
+            imdb_id=data.get("imdb_id") or data.get("imdbId"),
         )
 
     def to_dict(self) -> dict:
@@ -245,6 +271,10 @@ class CatalogItem:
             "poster": self.poster,
             "year": self.year,
             "genres": list(self.genres),
+            "rating": self.rating,
+            "overview": self.overview,
+            "runtime": self.runtime,
+            "imdb_id": self.imdb_id,
         }
 
 

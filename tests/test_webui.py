@@ -101,7 +101,7 @@ class TestWebUI(unittest.TestCase):
         self.assertIn("Alpha Movie", body)
         self.assertIn('id="search-input"', body)
         self.assertIn('id="catalog-grid"', body)
-        self.assertIn('href="/item/alpha"', body)
+        self.assertIn('href="/item/alpha?type=movie"', body)
         # inline assets only: no framework / CDN
         self.assertNotIn("<script src", body)
         self.assertNotIn("cdn", body.lower())
@@ -117,7 +117,7 @@ class TestWebUI(unittest.TestCase):
         self.assertIn("Torra", body)
         self.assertIn("Alpha Movie", body)
         self.assertIn("Film pertama.", body)
-        self.assertIn('href="/watch/alpha"', body)
+        self.assertIn("Sumber Torrent", body)
 
     def test_player_page_uses_injected_stream_url(self):
         status, _, body = self.get("/watch/alpha")

@@ -133,6 +133,7 @@ class TestSettings(TempStateTestCase):
             "hwdec": False,
             "player": "vlc",
             "theme": "light",
+            "tmdb_api_key": "",
         })
         # Partial: untouched keys keep their values.
         result = state.update_settings({"theme": "dark"})

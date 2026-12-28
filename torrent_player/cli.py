@@ -75,20 +75,25 @@ def _play(args) -> int:
 
 
 def _serve(args) -> int:
-    from .catalog import CatalogService, InMemoryCatalogSource
+    from .addon_catalog import AddonCatalog, seed_default_addons
     from .state import TorraState
-    from .webui import SAMPLE_ITEMS, WebUIServer
+    from .webui import WebUIServer
 
     state_path = Path(args.state).expanduser()
     # One JSON file: catalog sections (library/continue_watching)
     # and state sections (settings/addons/accounts) preserve each
     # other on write.
-    items = [{"id": i["id"], "type": i["type"], "name": i["title"],
-              "year": i["year"], "genres": i["genres"]}
-             for i in SAMPLE_ITEMS]
-    service = CatalogService(sources=[InMemoryCatalogSource(items)],
-                             storage_path=state_path)
-    server = WebUIServer(service, state=TorraState(state_path),
+    state = TorraState(state_path)
+    seeded = seed_default_addons(state)
+    for entry in seeded["installed"]:
+        _safe_print(f"Addon bawaan terpasang: {entry['name']}")
+    for failure in seeded["errors"]:
+        _safe_print(f"Addon bawaan belum terpasang "
+                    f"({failure['url']}): {failure['error']} "
+                    f"-- dicoba lagi saat Torra berikutnya jalan",
+                    file=sys.stderr)
+    catalog = AddonCatalog(state, storage_path=state_path)
+    server = WebUIServer(catalog, state=state,
                          host=args.host, port=args.port)
     _safe_print(f"Torra UI: {server.url} (state: {state_path}, "
                 f"Ctrl+C untuk berhenti)")

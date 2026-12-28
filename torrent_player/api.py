@@ -282,6 +282,17 @@ class TorraApp:
         return aggregate_subtitles(self._addon_clients(), type, item_id,
                                    langs=langs)
 
+    # -- streams ---------------------------------------------------------
+    def streams(self, type: str, item_id: str) -> dict:
+        """Sources for a title/episode from the catalog's stream
+        addons, seeders-sorted; honest errors when an addon is down."""
+        fn = getattr(self._catalog, "streams", None)
+        if not callable(fn):
+            return {"streams": [], "errors": []}
+        streams = fn(type, item_id)
+        errors = list(getattr(self._catalog, "last_errors", []) or [])
+        return {"streams": streams, "errors": errors}
+
     # -- playback --------------------------------------------------------
     def play(self, body: Mapping[str, Any]) -> dict:
         if self._playback_fn is not None:

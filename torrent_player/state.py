@@ -46,7 +46,8 @@ from typing import Callable, Mapping, Optional
 __all__ = ["TorraState", "DEFAULT_SETTINGS"]
 
 _STORAGE_VERSION = 1
-_OWN_SECTIONS = ("settings", "addons", "users", "sessions")
+_OWN_SECTIONS = ("settings", "addons", "users", "sessions",
+                 "defaults_seeded")
 
 
 #: Backoff between retries of a transiently locked file (see
@@ -137,6 +138,8 @@ DEFAULT_SETTINGS = {
     "hwdec": True,
     "player": "mpv",
     "theme": "dark",
+    # Optional user TMDB API key; empty = keyless addon catalog.
+    "tmdb_api_key": "",
 }
 
 _PBKDF2_ITERATIONS = 600_000  # OWASP recommendation for PBKDF2-HMAC-SHA256
@@ -167,6 +170,10 @@ def _validate_setting(key: str, value):
         if not isinstance(value, bool):
             raise ValueError("hwdec must be a boolean")
         return value
+    if key == "tmdb_api_key":
+        if not isinstance(value, str):
+            raise ValueError("tmdb_api_key must be a string")
+        return value.strip()
     if key in ("player", "theme"):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{key} must be a non-empty string")
@@ -361,6 +368,7 @@ class TorraState:
         self._addons: list[dict] = []
         self._users: dict = {}
         self._sessions: dict = {}
+        self._defaults_seeded = False
         self._load(self._read())
 
     # -- persistence --------------------------------------------------
@@ -407,6 +415,7 @@ class TorraState:
         self._addons = _addons_from_stored(doc.get("addons"))
         self._users = _users_from_stored(doc.get("users"))
         self._sessions = _sessions_from_stored(doc.get("sessions"))
+        self._defaults_seeded = bool(doc.get("defaults_seeded"))
 
     def _refresh_if_changed(self) -> None:
         """Pick up writes from another instance/process sharing the file.
@@ -430,6 +439,7 @@ class TorraState:
         doc["addons"] = copy.deepcopy(self._addons)
         doc["users"] = copy.deepcopy(self._users)
         doc["sessions"] = copy.deepcopy(self._sessions)
+        doc["defaults_seeded"] = self._defaults_seeded
         self._write_atomic(doc)
         self._signature = self._stat_signature()
 
@@ -552,6 +562,24 @@ class TorraState:
             self._addons = kept
             self._save()
             return True
+
+    @property
+    def defaults_seeded(self) -> bool:
+        """True once the bundled default addons have been seeded.
+
+        Persisted so a user who removes every default addon is not
+        re-seeded on the next start: removal is a real choice.
+        """
+        with self._lock:
+            self._refresh_if_changed()
+            return self._defaults_seeded
+
+    def mark_defaults_seeded(self) -> None:
+        with self._lock:
+            self._refresh_if_changed()
+            if not self._defaults_seeded:
+                self._defaults_seeded = True
+                self._save()
 
     # -- accounts -----------------------------------------------------
 

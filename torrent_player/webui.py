@@ -188,6 +188,13 @@ def _as_float(value: Any) -> float | None:
         return None
 
 
+def _runtime_minutes(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value)
+    match = re.search(r"\d+", str(value or ""))
+    return int(match.group()) if match else None
+
+
 def _slug(text: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     return slug or "item"
@@ -257,9 +264,11 @@ def _normalize_item(raw: Any, index: int = 0) -> dict[str, Any]:
         "genres": genres,
         "rating": _as_float(_field(raw, "rating", "imdbRating",
                                     "imdb_rating")),
-        "runtime": _as_int(_field(raw, "runtime")),
+        "runtime": _runtime_minutes(_field(raw, "runtime")),
         "stream_url": (str(stream_url).strip() or None
                        if stream_url else None),
+        "imdb_id": _field(raw, "imdb_id", "imdbId") or (
+            item_id.split(":")[0] if item_id.startswith("tt") else None),
         "in_library": bool(_field(raw, "in_library", "library",
                                    default=False)),
         "progress": progress,
@@ -384,11 +393,26 @@ class _CatalogAdapter:
         return [item for item in self.catalog()
                 if 0.0 < item["progress"] < 1.0]
 
-    def get(self, item_id: str) -> dict[str, Any] | None:
+    def errors(self) -> list[dict[str, Any]]:
+        """Source failures from the last catalog call (offline addon)."""
+        raw = getattr(self._source, "last_errors", None)
+        return list(raw) if isinstance(raw, list) else []
+
+    def get(self, item_id: str,
+            type: str | None = None) -> dict[str, Any] | None:
         method = self._method("get", "get_item", "detail")
         if method is not None:
-            raw = method(item_id)
-            return _normalize_item(raw) if raw is not None else None
+            try:
+                raw = method(item_id, type)
+            except TypeError:
+                raw = method(item_id)
+            if raw is None:
+                return None
+            item = _normalize_item(raw)
+            videos = _field(raw, "videos")
+            if isinstance(videos, list):
+                item["videos"] = videos
+            return item
         # Catalog first, then library/continue (an item may live only
         # there, e.g. removed from the catalog source since saving).
         for items in (self.catalog(), self.library(),
@@ -487,6 +511,17 @@ border-radius:var(--radius);margin-top:16px}
 .notice{background:var(--surface);border:1px solid var(--border);
 border-radius:10px;padding:12px 16px;color:var(--muted)}
 .empty{color:var(--muted);padding:24px 0}
+.streams{list-style:none;padding:0;margin:16px 0;display:grid;gap:10px}
+.stream{display:flex;gap:14px;align-items:center;flex-wrap:wrap;
+background:var(--surface);border:1px solid var(--border);
+border-radius:12px;padding:12px 16px}
+.stream .grow{flex:1;min-width:200px}
+.stream .title{font-weight:600;word-break:break-word}
+.episodes{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.episodes a{border:1px solid var(--border);border-radius:8px;
+padding:4px 10px;color:var(--muted);font-weight:600}
+.episodes a:hover,.episodes a.active{color:var(--text);
+border-color:var(--accent)}
 footer{border-top:1px solid var(--border);color:var(--muted);
 font-size:13px;padding:18px 24px;text-align:center}
 @media (max-width:640px){
@@ -525,7 +560,8 @@ _JS = """
   function card(item) {
     var a = document.createElement("a");
     a.className = "card";
-    a.href = "/item/" + encodeURIComponent(item.id);
+    a.href = "/item/" + encodeURIComponent(item.id) +
+      "?type=" + encodeURIComponent(item.type || "movie");
     if (item.poster) {
       var img = document.createElement("img");
       img.className = "poster"; img.src = item.poster;
@@ -672,7 +708,8 @@ def _card_html(item: Mapping[str, Any]) -> str:
                     f'aria-valuemax="100"><div style="width:{pct}%">'
                     f'</div></div>')
     return (
-        f'<a class="card" href="/item/{quote(item["id"], safe="")}">'
+        f'<a class="card" href="/item/{quote(item["id"], safe="")}'
+        f'?type={quote(item.get("type") or "movie", safe="")}">'
         f'{_poster_html(item)}'
         f'<div class="card-body">'
         f'<p class="card-title">{_esc(item["title"])}</p>'
@@ -735,6 +772,7 @@ def _home_page(catalog: _CatalogAdapter, query: str) -> bytes:
         return _page(f"Pencarian {query} · Torra", body, query=query)
 
     items = catalog.catalog()
+    errors = catalog.errors()
     sections = [
         '<h1 id="page-heading">Katalog</h1>',
         f'<p class="subtitle" id="result-count">{len(items)} judul</p>',
@@ -751,6 +789,17 @@ def _home_page(catalog: _CatalogAdapter, query: str) -> bytes:
         sections.append(
             f'<section data-home-section><h2>Library</h2>'
             f'<div class="row">{cards}</div></section>')
+    if errors and not items:
+        names = ", ".join(str(e.get("addon") or "?") for e in errors)
+        sections.append(
+            f'<p class="notice">Katalog belum bisa dimuat: addon '
+            f'{_esc(names)} tidak terjangkau (offline?). Periksa '
+            f'koneksi lalu muat ulang halaman ini.</p>')
+    elif errors:
+        names = ", ".join(str(e.get("addon") or "?") for e in errors)
+        sections.append(
+            f'<p class="notice">Sebagian sumber tidak terjangkau: '
+            f'{_esc(names)}. Judul di bawah dari addon yang online.</p>')
     sections.append(
         '<h2>Semua Judul</h2>'
         + _grid_html(items, "Katalog masih kosong."))
@@ -766,7 +815,61 @@ def _list_page(title: str, items: list[dict[str, Any]],
     return _page(f"{title} · Torra", body)
 
 
-def _detail_page(item: dict[str, Any]) -> bytes:
+
+_DETAIL_JS = """
+(function () {
+  var msg = document.getElementById("play-msg");
+  document.querySelectorAll("[data-play-stream]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var stream;
+      try { stream = JSON.parse(b.dataset.playStream); }
+      catch (e) { return; }
+      b.disabled = true;
+      if (msg) msg.textContent = "Menyiapkan stream\u2026";
+      fetch("/api/play", {method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({stream: stream})})
+        .then(function (r) { return r.json().then(function (d) {
+          if (!r.ok) throw new Error(d.error || r.status); return d; }); })
+        .then(function (d) {
+          if (msg) msg.textContent = d.url
+            ? "Memutar lewat " + d.url : "Pemutaran dimulai.";
+        })
+        .catch(function (err) {
+          if (msg) msg.textContent = "Gagal memutar: " + err.message;
+          b.disabled = false;
+        });
+    });
+  });
+})();
+""".strip()
+
+def _stream_row_html(entry: Mapping[str, Any]) -> str:
+    bits = []
+    if entry.get("quality"):
+        bits.append(str(entry["quality"]))
+    if entry.get("seeds") is not None:
+        bits.append(f'{entry["seeds"]} seeds')
+    if entry.get("size"):
+        bits.append(str(entry["size"]))
+    if entry.get("addon"):
+        bits.append(str(entry["addon"]))
+    payload = _esc(json.dumps(entry.get("stream") or {},
+                               ensure_ascii=False))
+    title = str(entry.get("title") or entry.get("name") or "Stream")
+    title = title.splitlines()[0] if title else "Stream"
+    return (
+        f'<li class="stream"><div class="grow">'
+        f'<div class="title">{_esc(title)}</div>'
+        f'<div class="meta">{_esc(" · ".join(bits))}</div></div>'
+        f'<button type="button" class="button" '
+        f'data-play-stream="{payload}">&#9654; Putar</button></li>')
+
+
+def _detail_page(item: dict[str, Any],
+                 streams: list[dict[str, Any]] | None = None,
+                 stream_errors: list[dict[str, Any]] | None = None,
+                 video_id: str | None = None) -> bytes:
     chips = "".join(f'<span class="chip">{_esc(g)}</span>'
                     for g in item["genres"])
     progress = ""
@@ -775,6 +878,48 @@ def _detail_page(item: dict[str, Any]) -> bytes:
         progress = (f'<p class="meta">Sudah ditonton {pct}%</p>'
                     f'<div class="progress"><div '
                     f'style="width:{pct}%"></div></div>')
+    episodes = ""
+    videos = item.get("videos") or []
+    if videos:
+        links = []
+        for video in videos[:200]:
+            vid = str(video.get("id") or "")
+            if not vid:
+                continue
+            label = ""
+            if video.get("season") is not None and \
+                    video.get("episode") is not None:
+                label = f'S{video["season"]}E{video["episode"]}'
+            label = label or str(video.get("title") or vid)
+            active = ' class="active"' if vid == video_id else ""
+            links.append(
+                f'<a{active} href="/item/{quote(item["id"], safe="")}'
+                f'?type={quote(item.get("type") or "series", safe="")}'
+                f'&video={quote(vid, safe="")}">{_esc(label)}</a>')
+        if links:
+            episodes = ('<h2>Episode</h2><div class="episodes">'
+                        + "".join(links) + "</div>")
+    if streams:
+        rows = "".join(_stream_row_html(e) for e in streams)
+        sources = (f'<h2>Sumber Torrent ({len(streams)})</h2>'
+                   f'<p class="notice" id="play-msg" role="status"></p>'
+                   f'<ul class="streams">{rows}</ul>')
+    elif stream_errors:
+        names = ", ".join(str(e.get("addon") or "?")
+                          for e in stream_errors)
+        sources = (f'<h2>Sumber Torrent</h2>'
+                   f'<p class="notice">Addon stream {_esc(names)} '
+                   f'tidak terjangkau (offline?), jadi sumber belum '
+                   f'bisa dicari. Periksa koneksi lalu muat ulang.</p>')
+    elif videos and not video_id:
+        sources = ('<h2>Sumber Torrent</h2>'
+                   '<p class="notice">Pilih episode di atas untuk '
+                   'mencari sumber torrent-nya.</p>')
+    else:
+        sources = ('<h2>Sumber Torrent</h2>'
+                   '<p class="notice">Tidak ada sumber torrent '
+                   'tersedia untuk judul ini dari addon yang '
+                   'terpasang.</p>')
     body = f"""
 <a class="back" href="/">&larr; Katalog</a>
 <div class="detail">
@@ -785,10 +930,11 @@ def _detail_page(item: dict[str, Any]) -> bytes:
 <div class="chips">{chips}</div>
 <p>{_esc(item["overview"] or "Belum ada sinopsis.")}</p>
 {progress}
-<p><a class="button" href="/watch/{quote(item["id"], safe="")}">&#9654; Putar</a></p>
 </div>
-</div>"""
-    return _page(f'{item["title"]} · Torra', body)
+</div>
+{episodes}
+{sources}"""
+    return _page(f'{item["title"]} · Torra', body, script=_DETAIL_JS)
 
 
 def _player_page(item: dict[str, Any], stream_url: str | None) -> bytes:
@@ -846,7 +992,8 @@ _SETTINGS_JS = """
         .filter(Boolean),
       buffer_seconds: parseInt(
         document.getElementById("buffer-seconds").value, 10),
-      hwdec: document.getElementById("hwdec").checked
+      hwdec: document.getElementById("hwdec").checked,
+      tmdb_api_key: document.getElementById("tmdb-api-key").value.trim()
     }, "PUT").then(function () { show("Pengaturan tersimpan."); })
       .catch(function (err) { show("Gagal: " + err.message); });
   });
@@ -875,6 +1022,15 @@ def _settings_page(app: Any) -> bytes:
  aria-label="URL manifest addon" style="min-width:320px">
 <button type="submit">Pasang Addon</button>
 </form>
+<h2>Katalog TMDB (opsional)</h2>
+<p class="meta">Isi API key TMDB milikmu (gratis dari
+themoviedb.org) untuk katalog poster/rating/sinopsis dari TMDB.
+Kosongkan untuk memakai katalog bawaan tanpa key. Pencarian
+sumber torrent selalu memakai IMDb ID filmnya.</p>
+<p><label>TMDB API key
+<input id="tmdb-api-key" type="password" autocomplete="off"
+ value="{_esc(settings.get("tmdb_api_key", ""))}"
+ placeholder="kosong = katalog bawaan"></label></p>
 <h2>Pemutaran</h2>
 <form id="settings-form">
 <p><label>Bahasa subtitle (pisah koma)
@@ -1164,18 +1320,42 @@ def make_handler(catalog: Any = None, stream_resolver: Any = None,
                                       "count": len(subs)}, head_only)
             elif path == "/settings":
                 self._send_html(200, _settings_page(app), head_only)
+            elif path.startswith("/api/streams/"):
+                rest = path[len("/api/streams/"):]
+                type_, _, item_id = rest.partition("/")
+                result = app.streams(unquote(type_), unquote(item_id))
+                self._send_json(200, {**result,
+                                      "count": len(result["streams"])},
+                                head_only)
             elif path.startswith("/api/item/"):
-                item = adapter.get(unquote(path[len("/api/item/"):]))
+                type_ = (query.get("type") or [None])[0]
+                item = adapter.get(unquote(path[len("/api/item/"):]),
+                                   type_)
                 if item is None:
                     self._not_found(path, head_only)
                 else:
                     self._send_json(200, {"item": item}, head_only)
             elif path.startswith("/item/"):
-                item = adapter.get(unquote(path[len("/item/"):]))
+                type_ = (query.get("type") or [None])[0]
+                video_id = (query.get("video") or [None])[0]
+                item = adapter.get(unquote(path[len("/item/"):]), type_)
                 if item is None:
                     self._not_found(path, head_only)
                 else:
-                    self._send_html(200, _detail_page(item), head_only)
+                    kind = type_ or item.get("type") or "movie"
+                    if item.get("videos") and not video_id:
+                        streams, errors = [], []
+                    else:
+                        # Stream addons match on IMDb ID, not title:
+                        # episode id already embeds it; for a movie
+                        # use the meta's imdb_id when present.
+                        stream_id = video_id or item.get("imdb_id") \
+                            or item["id"]
+                        result = app.streams(kind, stream_id)
+                        streams = result["streams"]
+                        errors = result["errors"]
+                    self._send_html(200, _detail_page(
+                        item, streams, errors, video_id), head_only)
             elif path.startswith("/watch/"):
                 item = adapter.get(unquote(path[len("/watch/"):]))
                 if item is None:
@@ -1303,12 +1483,21 @@ class WebUIServer:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="torra-webui",
-        description="Torra desktop web UI (sample catalog).")
+        description="Torra desktop web UI (addon catalog).")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--state", default="~/.torra/state.json")
     args = parser.parse_args(argv)
 
-    server = WebUIServer(host=args.host, port=args.port)
+    from pathlib import Path
+
+    from .addon_catalog import AddonCatalog, seed_default_addons
+    from .state import TorraState
+    state_path = Path(args.state).expanduser()
+    state = TorraState(state_path)
+    seed_default_addons(state)
+    server = WebUIServer(AddonCatalog(state, storage_path=state_path),
+                         state=state, host=args.host, port=args.port)
     print(f"Torra UI: {server.url} (Ctrl+C untuk berhenti)")
     try:
         server.serve_forever()

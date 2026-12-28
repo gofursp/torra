@@ -429,6 +429,7 @@ class Meta:
     videos: list[Video] = field(default_factory=list)
     links: list[dict] = field(default_factory=list)
     behavior_hints: dict = field(default_factory=dict)
+    imdb_id: str | None = None
     unknown: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -467,12 +468,13 @@ class Meta:
             videos=[Video.from_dict(v, ctx) for v in raw_videos],
             links=[dict(x) for x in raw_links],
             behavior_hints=_opt_dict(d, "behaviorHints", ctx),
+            imdb_id=_opt_str(d, "imdb_id", ctx),
             unknown=_split(d, {"id", "type", "name", "poster",
                                "posterShape", "background", "logo",
                                "description", "releaseInfo", "year",
                                "runtime", "genres", "genre", "cast",
                                "director", "imdbRating", "videos",
-                               "links", "behaviorHints"}),
+                               "links", "behaviorHints", "imdb_id"}),
         )
 
     def to_dict(self) -> dict:
@@ -486,6 +488,7 @@ class Meta:
             "director": self.director, "imdbRating": self.imdb_rating,
             "videos": [v.to_dict() for v in self.videos],
             "links": self.links, "behaviorHints": self.behavior_hints,
+            "imdb_id": self.imdb_id,
         }), **self.unknown}
 
 

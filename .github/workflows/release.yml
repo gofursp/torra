@@ -58,13 +58,10 @@ jobs:
           - os: ubuntu-22.04
             label: linux-x64
             bundles: deb,appimage
-          # macos-latest runners are Apple Silicon (arm64), the
-          # same runner ci.yml builds on. There is no reliable
-          # Intel runner anymore, so Intel Macs are not covered; a
-          # universal build would also need a universal2 sidecar.
-          - os: macos-latest
-            label: macos-arm64
-            bundles: dmg
+          # macOS skipped by owner decision 2026-12-28: runner
+          # capacity/signing failures blocked publishing. Desktop
+          # macOS still builds in ci.yml; re-add this matrix entry
+          # to ship a .dmg again.
     env:
       # Optional signing secrets; empty string when unset.
       WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}

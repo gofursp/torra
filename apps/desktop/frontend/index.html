@@ -13,38 +13,24 @@
         background: #101418;
         color: #e8edf2;
         font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        text-align: center;
       }
       main {
-        max-width: 36rem;
         padding: 2rem;
         line-height: 1.55;
       }
-      code {
-        background: #1c232c;
-        padding: 0.1em 0.35em;
-        border-radius: 0.3em;
-        word-break: break-all;
-      }
-      #status {
-        background: #161c23;
-        border: 1px solid #26303c;
-        border-radius: 0.5em;
-        padding: 0.8em 1em;
-        min-height: 1.55em;
-      }
-      #status.failed {
-        border-color: #7a3b3b;
-        background: #221619;
+      h1 {
+        margin: 0 0 1rem;
+        font-size: 2rem;
+        letter-spacing: 0.02em;
       }
       .spinner {
-        display: inline-block;
-        width: 0.9em;
-        height: 0.9em;
-        margin-right: 0.5em;
-        border: 2px solid #3a4654;
+        width: 2rem;
+        height: 2rem;
+        margin: 0 auto 1rem;
+        border: 3px solid #3a4654;
         border-top-color: #e8edf2;
         border-radius: 50%;
-        vertical-align: -0.15em;
         animation: spin 0.9s linear infinite;
       }
       @keyframes spin {
@@ -52,8 +38,16 @@
           transform: rotate(360deg);
         }
       }
+      #status {
+        margin: 0;
+        color: #9aa7b4;
+      }
+      #status.failed {
+        color: #e8a0a0;
+      }
       button {
         font: inherit;
+        margin-top: 1.25rem;
         background: #e8edf2;
         color: #101418;
         border: 0;
@@ -64,63 +58,42 @@
       button:hover {
         background: #ffffff;
       }
-      a {
-        color: #9fc3e8;
-      }
-      .muted {
-        color: #9aa7b4;
-        font-size: 0.92em;
-      }
     </style>
   </head>
   <body>
+    <!-- Loading page only: shown while the local server starts, then
+         the shell navigates this window to the real web UI as soon as
+         the server answers. No console window, no technical detail. -->
     <main>
       <h1>Torra</h1>
-      <p id="status"><span class="spinner"></span><span id="status-text">Starting the Torra server…</span></p>
-      <p>
-        This bundled page is only a fallback. The desktop shell starts the
-        local Torra server itself (<code>torra serve</code>, default
-        <code>http://127.0.0.1:8765/</code>) and switches this window to
-        the real web UI as soon as the server answers.
-      </p>
-      <p>
-        <button id="restart" type="button" hidden>Restart server</button>
-        <a href="http://127.0.0.1:8765/">Open the web UI manually</a>
-      </p>
-      <p class="muted">
-        If the server cannot start: install the Torra CLI so
-        <code>torra</code> is on your PATH, place a
-        <code>torra-server</code> binary next to the app, or set
-        <code>TORRA_SERVER_CMD</code> (for example
-        <code>python3 -m torrent_player.cli serve</code>). The tray icon
-        also has <em>Restart server</em> and <em>Quit Torra</em>; closing
-        this window minimises to the tray unless
-        <code>TORRA_CLOSE_TO_TRAY=0</code> is set.
-      </p>
+      <div class="spinner" id="spinner" aria-hidden="true"></div>
+      <p id="status"><span id="status-text">Starting Torra…</span></p>
+      <button id="restart" type="button" hidden>Restart server</button>
     </main>
     <script>
       (function () {
         var statusBox = document.getElementById("status");
         var statusText = document.getElementById("status-text");
+        var spinner = document.getElementById("spinner");
         var restartButton = document.getElementById("restart");
         var invoke =
           window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
 
         // Called from Rust (window.eval) whenever the supervisor state
-        // changes while this fallback page is showing.
+        // changes while this loading page is showing.
         window.__torraServerStatus = function (text) {
           if (typeof text !== "string" || !text) return;
           statusText.textContent = text;
           var failed =
             /not running|no Torra|already used|giving up|not managed/i.test(text);
           statusBox.classList.toggle("failed", failed);
-          statusBox.querySelector(".spinner").style.display = failed ? "none" : "";
+          spinner.style.display = failed ? "none" : "";
+          restartButton.hidden = !failed || !invoke;
         };
 
         if (invoke) {
-          restartButton.hidden = false;
           restartButton.addEventListener("click", function () {
-            window.__torraServerStatus("Restarting the Torra server…");
+            window.__torraServerStatus("Restarting Torra…");
             invoke("restart_server").catch(function () {});
           });
           // Poll as a backstop: covers status changes that happened

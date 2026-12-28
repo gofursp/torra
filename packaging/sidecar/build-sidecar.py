@@ -116,6 +116,9 @@ def main() -> int:
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
+        # Windowed: no console window on Windows (spec also sets
+        # console=False; keep both so a spec edit cannot regress it).
+        "--windowed",
         "--workpath", str(WORK_DIR),
         "--distpath", str(DIST_DIR),
         str(SPEC),

@@ -641,6 +641,7 @@ fn python_candidate(config: &ShellConfig) -> Option<Candidate> {
         if let Some(root) = &repo_root {
             probe.current_dir(root);
         }
+        hide_console(&mut probe, 0);
         let importable = match probe.spawn() {
             Ok(mut child) => {
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -705,6 +706,20 @@ fn discover_candidates(app: &AppHandle, config: &ShellConfig) -> Vec<Candidate> 
     candidates
 }
 
+
+/// Windows: never let a spawned helper/server flash a console window.
+/// The shell is a GUI app (windows_subsystem = "windows"); a console
+/// child spawned without CREATE_NO_WINDOW gets its own black console
+/// window. Combine with any flags the caller already needs.
+#[cfg(windows)]
+fn hide_console(command: &mut Command, extra_flags: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(extra_flags | CREATE_NO_WINDOW);
+}
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command, _extra_flags: u32) {}
+
 // ---------------------------------------------------------------------------
 // Spawning / stopping the server
 // ---------------------------------------------------------------------------
@@ -733,11 +748,14 @@ fn spawn_candidate(shared: &Shared, candidate: &Candidate) -> std::io::Result<Ch
             if let Ok(log_err) = log.try_clone() {
                 command.stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
             } else {
-                command.stdout(Stdio::from(log)).stderr(Stdio::inherit());
+                command.stdout(Stdio::from(log)).stderr(Stdio::null());
             }
         }
+        // No log file: null stdio. Inheriting from this GUI shell
+        // gives the child no valid console handles on Windows and
+        // must never be a reason to allocate a console window.
         None => {
-            command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            command.stdout(Stdio::null()).stderr(Stdio::null());
         }
     }
     // Own process group so a clean stop can signal the whole tree
@@ -750,9 +768,8 @@ fn spawn_candidate(shared: &Shared, candidate: &Candidate) -> std::io::Result<Ch
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        hide_console(&mut command, CREATE_NEW_PROCESS_GROUP);
     }
     command.spawn()
 }
@@ -773,12 +790,14 @@ fn kill_child(child: &mut Child) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let mut taskkill = Command::new("taskkill");
+        taskkill
             .args(["/PID", &pid.to_string(), "/T"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        hide_console(&mut taskkill, 0);
+        let _ = taskkill.status();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -816,12 +835,14 @@ fn kill_child_pid_sync(shared: &Shared) {
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let mut taskkill = Command::new("taskkill");
+        taskkill
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        hide_console(&mut taskkill, 0);
+        let _ = taskkill.status();
     }
     #[cfg(not(any(unix, windows)))]
     let _ = pid;

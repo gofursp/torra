@@ -24,7 +24,7 @@ packaging/
 │   └── README.md
 ├── sidecar/
 │   ├── torra_server.py        entry point of the torra-server binary
-│   ├── torra-server.spec      PyInstaller spec (onefile, console)
+│   ├── torra-server.spec      PyInstaller spec (onefile, windowed)
 │   ├── build-sidecar.py       build + place binary for Tauri externalBin
 │   ├── vendor_runtime_hook.py puts bundled mpv on PATH at startup
 │   └── README.md

@@ -18,9 +18,23 @@ when they are absent on the user's machine.
 """
 from __future__ import annotations
 
+import os
 import sys
 
-from torrent_player.cli import main
+
+def _ensure_stdio() -> None:
+    """Windowed (console=False) builds have sys.stdout/stderr = None
+    on Windows; any print() would crash the server at startup.
+    Point missing streams at devnull (the desktop shell captures
+    real output through its own log file / null stdio)."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+
+
+_ensure_stdio()
+
+from torrent_player.cli import main  # noqa: E402
 
 if __name__ == "__main__":
     argv = sys.argv[1:]

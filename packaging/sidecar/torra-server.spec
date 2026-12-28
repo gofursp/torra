@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for the torra-server sidecar (one file, console).
+"""PyInstaller spec for the torra-server sidecar (one file, windowed).
 
 Build via packaging/sidecar/build-sidecar.py, which places the result
 at apps/desktop/src-tauri/binaries/torra-server-<target-triple>[.exe]
@@ -8,8 +8,10 @@ run this on the OS/architecture the binary is for (the release
 workflow's matrix does exactly that).
 
 Notes:
-- onefile + console: the server logs to stdout; the shell can capture
-  it. Startup pays a one-time self-extraction cost (~100 ms scale).
+- onefile + windowed (console=False): on Windows the sidecar must
+  never show a console window; the desktop shell shows its loading
+  page instead and captures output via the log file / null stdio.
+  Startup pays a one-time self-extraction cost (~100 ms scale).
 - upx=False: UPX-packed binaries break macOS notarization and trip
   Windows AV heuristics; size is not worth it.
 - Vendor bundling (phase 4): if packaging/vendor/dist/<platform>/
@@ -168,8 +170,8 @@ exe = EXE(
     upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
-    disable_windowed_traceback=False,
+    console=False,
+    disable_windowed_traceback=True,
     argv_emulation=False,
     # macOS: leave unset so the release workflow's codesign/notarize
     # step (APPLE_SIGNING_IDENTITY) owns signing; ad-hoc signing here

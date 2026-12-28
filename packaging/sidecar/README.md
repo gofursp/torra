@@ -11,7 +11,7 @@ and bundled next to the Tauri app as an `externalBin`.
 - `torra_server.py` — entry point. No arguments means `serve` on
   `127.0.0.1:8765`; `serve --port N` and the one-shot magnet CLI
   pass through to `torra`; `--help` exits 0 (smoke test).
-- `torra-server.spec` — PyInstaller spec: onefile, console (logs to
+- `torra-server.spec` — PyInstaller spec: onefile, windowed/no-console (logs to
   stdout), no UPX (breaks notarization, trips AV), explicit
   hidden imports for every `torrent_player` submodule.
 - `build-sidecar.py` — runs PyInstaller and copies the result to

@@ -124,14 +124,14 @@ class TestSettings(TempStateTestCase):
             "subtitle_langs": [" IND ", "eng", "ind"],  # normalized+deduped
             "buffer_seconds": 90,
             "hwdec": False,
-            "player": " vlc ",
+            "player": " MPV ",
             "theme": "light",
         })
         self.assertEqual(result, {
             "subtitle_langs": ["ind", "eng"],
             "buffer_seconds": 90,
             "hwdec": False,
-            "player": "vlc",
+            "player": "mpv",
             "theme": "light",
             "tmdb_api_key": "",
         })
@@ -343,12 +343,12 @@ class TestPersistence(TempStateTestCase):
 
     def test_non_ascii_roundtrip_regardless_of_locale(self):
         # State is utf-8 on disk even where the locale encoding is
-        # cp1252 (Windows default): a non-ascii player name and a
+        # cp1252 (Windows default): a non-ascii theme name and a
         # non-ascii foreign section survive a save/reload cycle.
         state = TorraState(self.path)
-        state.update_settings({"player": "Pemutar \u2605 \u00b7 \u2026"})
+        state.update_settings({"theme": "Pemutar \u2605 \u00b7 \u2026"})
         reloaded = TorraState(self.path)
-        self.assertEqual(reloaded.settings["player"],
+        self.assertEqual(reloaded.settings["theme"],
                          "Pemutar \u2605 \u00b7 \u2026")
         raw = self.path.read_bytes()
         self.assertIn("Pemutar \u2605".encode("utf-8"), raw)
@@ -548,7 +548,7 @@ class TestBundle(TempStateTestCase):
         bundle = json.loads(json.dumps(self.BUNDLE))
 
         target = TorraState()
-        target.update_settings({"player": "vlc"})
+        target.update_settings({"player": "mpv"})
         target.install_addon(
             "https://keep.example.invalid/addon",
             client_factory=fake_factory(
@@ -571,7 +571,7 @@ class TestBundle(TempStateTestCase):
         bundle = json.loads(json.dumps(self.BUNDLE))
 
         target = TorraState()
-        target.update_settings({"player": "vlc", "hwdec": False})
+        target.update_settings({"player": "mpv", "hwdec": False})
         target.install_addon(
             "https://keep.example.invalid/addon",
             client_factory=fake_factory(

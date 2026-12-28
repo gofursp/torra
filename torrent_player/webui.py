@@ -522,6 +522,16 @@ border-radius:12px;padding:12px 16px}
 padding:4px 10px;color:var(--muted);font-weight:600}
 .episodes a:hover,.episodes a.active{color:var(--text);
 border-color:var(--accent)}
+.player-wrap{margin-top:20px}
+.player-status{display:flex;align-items:center;gap:10px;
+color:var(--muted);margin:10px 0 0}
+.spinner{width:18px;height:18px;flex:none;border-radius:50%;
+border:3px solid var(--border);border-top-color:var(--accent);
+animation:torra-spin .8s linear infinite}
+.spinner[hidden]{display:none}
+@keyframes torra-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spinner{animation:none}}
+.player-tools{margin-top:10px}
 footer{border-top:1px solid var(--border);color:var(--muted);
 font-size:13px;padding:18px 24px;text-align:center}
 @media (max-width:640px){
@@ -639,6 +649,22 @@ _PLAYER_JS = """
 (function () {
   var video = document.querySelector("video[data-item-id]");
   if (!video || !video.getAttribute("src")) return;
+  var status = document.getElementById("player-status-text");
+  var spinner = document.getElementById("player-spinner");
+  function setStatus(text, busy) {
+    if (status) status.textContent = text;
+    if (spinner) spinner.hidden = !busy;
+  }
+  setStatus("Buffering\u2026", true);
+  video.addEventListener("waiting", function () {
+    setStatus("Buffering\u2026", true); });
+  video.addEventListener("playing", function () {
+    setStatus("Memutar", false); });
+  video.addEventListener("error", function () {
+    setStatus("Video tidak bisa diputar di player tertanam " +
+      "(formatnya mungkin tidak didukung browser). " +
+      "Ganti player ke mpv di Pengaturan bila perlu.", false);
+  }, true);
   var key = "torra-progress-" + video.dataset.itemId;
   var last = -1;
   try {
@@ -818,26 +844,122 @@ def _list_page(title: str, items: list[dict[str, Any]],
 
 _DETAIL_JS = """
 (function () {
-  var msg = document.getElementById("play-msg");
-  document.querySelectorAll("[data-play-stream]").forEach(function (b) {
+  var wrap = document.getElementById("player-wrap");
+  var video = document.getElementById("torra-video");
+  var status = document.getElementById("player-status-text");
+  var spinner = document.getElementById("player-spinner");
+  var buttons = document.querySelectorAll("[data-play-stream]");
+  if (!wrap || !video || !buttons.length) return;
+  var itemId = video.dataset.itemId;
+  var key = "torra-progress-" + itemId;
+  var last = -1, resumeAt = 0;
+  try {
+    resumeAt = parseFloat(localStorage.getItem(key) || "0") || 0;
+  } catch (e) { resumeAt = 0; }
+  if (!resumeAt && video.dataset.position)
+    resumeAt = parseFloat(video.dataset.position) || 0;
+
+  function setStatus(text, busy) {
+    if (status) status.textContent = text;
+    if (spinner) spinner.hidden = !busy;
+  }
+  function report(now) {
+    fetch("/api/progress", {method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({item_id: itemId,
+        item: {id: itemId, type: video.dataset.itemType,
+               title: video.dataset.itemTitle,
+               poster: video.dataset.itemPoster || null},
+        video_id: video.dataset.videoId || null,
+        position_seconds: now,
+        duration_seconds: video.duration || null})})
+      .catch(function () {});
+  }
+  video.addEventListener("loadedmetadata", function () {
+    if (resumeAt > 5 && resumeAt < video.duration - 5)
+      video.currentTime = resumeAt;
+  });
+  video.addEventListener("waiting", function () {
+    setStatus("Buffering\u2026", true);
+  });
+  video.addEventListener("playing", function () {
+    setStatus("Memutar", false);
+  });
+  video.addEventListener("pause", function () {
+    if (!video.ended) setStatus("Jeda", false);
+  });
+  video.addEventListener("ended", function () {
+    setStatus("Selesai", false);
+    try { localStorage.removeItem(key); } catch (e) {}
+    report(Math.floor(video.duration || 0));
+  });
+  video.addEventListener("error", function () {
+    if (!video.getAttribute("src")) return;
+    setStatus("Video tidak bisa diputar di player tertanam " +
+      "(formatnya mungkin tidak didukung browser). Coba sumber " +
+      "lain, atau ganti player ke mpv di Pengaturan.", false);
+  }, true);
+  video.addEventListener("timeupdate", function () {
+    var now = Math.floor(video.currentTime);
+    if (now !== last && now > 0) {
+      last = now;
+      try { localStorage.setItem(key, String(now)); } catch (e) {}
+      if (now % 10 === 0) report(now);
+    }
+  });
+  var fs = document.getElementById("player-fullscreen");
+  if (fs) fs.addEventListener("click", function () {
+    if (video.requestFullscreen) video.requestFullscreen();
+  });
+
+  buttons.forEach(function (b) {
     b.addEventListener("click", function () {
       var stream;
       try { stream = JSON.parse(b.dataset.playStream); }
       catch (e) { return; }
-      b.disabled = true;
-      if (msg) msg.textContent = "Menyiapkan stream\u2026";
+      buttons.forEach(function (x) { x.disabled = true; });
+      wrap.hidden = false;
+      wrap.scrollIntoView({behavior: "smooth", block: "start"});
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+      setStatus("Menghubungkan ke peer\u2026", true);
       fetch("/api/play", {method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({stream: stream})})
+        body: JSON.stringify({stream: stream,
+          item: {id: itemId, type: video.dataset.itemType,
+                 title: video.dataset.itemTitle}})})
         .then(function (r) { return r.json().then(function (d) {
-          if (!r.ok) throw new Error(d.error || r.status); return d; }); })
+          if (!r.ok) throw new Error(d.error || "gagal memulai");
+          return d; }); })
         .then(function (d) {
-          if (msg) msg.textContent = d.url
-            ? "Memutar lewat " + d.url : "Pemutaran dimulai.";
+          buttons.forEach(function (x) { x.disabled = false; });
+          if (d.player === "mpv") {
+            setStatus("Memutar di mpv\u2026", false);
+            return;
+          }
+          if (!d.stream_url) {
+            setStatus("Sumber ini tidak bisa diputar di sini. " +
+              "Coba sumber lain.", false);
+            return;
+          }
+          (d.subtitles || []).forEach(function (url) {
+            if (/\\.vtt($|\\?)/i.test(url)) {
+              var track = document.createElement("track");
+              track.kind = "subtitles"; track.src = url;
+              video.appendChild(track);
+            }
+          });
+          setStatus("Buffering\u2026", true);
+          video.src = d.stream_url;
+          var played = video.play();
+          if (played && played.catch) played.catch(function () {
+            setStatus("Tekan tombol play untuk mulai.", false);
+          });
         })
         .catch(function (err) {
-          if (msg) msg.textContent = "Gagal memutar: " + err.message;
-          b.disabled = false;
+          buttons.forEach(function (x) { x.disabled = false; });
+          setStatus("Gagal memutar: " + err.message, false);
         });
     });
   });
@@ -902,7 +1024,6 @@ def _detail_page(item: dict[str, Any],
     if streams:
         rows = "".join(_stream_row_html(e) for e in streams)
         sources = (f'<h2>Sumber Torrent ({len(streams)})</h2>'
-                   f'<p class="notice" id="play-msg" role="status"></p>'
                    f'<ul class="streams">{rows}</ul>')
     elif stream_errors:
         names = ", ".join(str(e.get("addon") or "?")
@@ -933,6 +1054,21 @@ def _detail_page(item: dict[str, Any],
 </div>
 </div>
 {episodes}
+<section class="player-wrap" id="player-wrap" hidden>
+<video id="torra-video" controls playsinline preload="auto"
+ data-item-id="{_esc(item["id"])}"
+ data-item-type="{_esc(item.get("type") or "movie")}"
+ data-item-title="{_esc(item["title"])}"
+ data-item-poster="{_esc(item.get("poster") or "")}"
+ data-video-id="{_esc(video_id or "")}"
+ data-position="{_esc(item.get("position_seconds") or "")}"
+{f' poster="{_esc(item["poster"])}"' if item.get("poster") else ""}></video>
+<p class="player-status" role="status">
+<span class="spinner" id="player-spinner" hidden></span>
+<span id="player-status-text"></span></p>
+<p class="player-tools"><button type="button" class="button"
+ id="player-fullscreen">Layar Penuh</button></p>
+</section>
 {sources}"""
     return _page(f'{item["title"]} · Torra', body, script=_DETAIL_JS)
 
@@ -949,8 +1085,11 @@ def _player_page(item: dict[str, Any], stream_url: str | None) -> bytes:
 <a class="back" href="/item/{quote(item["id"], safe="")}">&larr; {_esc(item["title"])}</a>
 <h1>{_esc(item["title"])}</h1>
 <p class="meta">{_esc(_meta_text(item))}</p>
-<video controls preload="metadata" playsinline{src}{poster}
+<video controls autoplay preload="auto" playsinline{src}{poster}
  data-item-id="{_esc(item["id"])}"></video>
+<p class="player-status" role="status">
+<span class="spinner" id="player-spinner" hidden></span>
+<span id="player-status-text"></span></p>
 {notice}
 <p>{_esc(item["overview"])}</p>"""
     return _page(f'Putar {item["title"]} · Torra', body,
@@ -993,6 +1132,7 @@ _SETTINGS_JS = """
       buffer_seconds: parseInt(
         document.getElementById("buffer-seconds").value, 10),
       hwdec: document.getElementById("hwdec").checked,
+      player: document.getElementById("player-mode").value,
       tmdb_api_key: document.getElementById("tmdb-api-key").value.trim()
     }, "PUT").then(function () { show("Pengaturan tersimpan."); })
       .catch(function (err) { show("Gagal: " + err.message); });
@@ -1038,6 +1178,11 @@ sumber torrent selalu memakai IMDb ID filmnya.</p>
 <p><label>Buffer (detik)
 <input id="buffer-seconds" type="number" min="10" max="300"
  value="{_esc(settings.get("buffer_seconds", 60))}"></label></p>
+<p><label>Player
+<select id="player-mode">
+<option value="embedded"{" selected" if settings.get("player", "embedded") != "mpv" else ""}>Tertanam di Torra (default)</option>
+<option value="mpv"{" selected" if settings.get("player") == "mpv" else ""}>mpv eksternal</option>
+</select></label></p>
 <p><label><input id="hwdec" type="checkbox"
  {"checked" if settings.get("hwdec", True) else ""}>
  Dekode hardware</label></p>

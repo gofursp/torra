@@ -421,6 +421,7 @@ class PlaybackSession:
         self.bridge = bridge      # RangeBridge-like, or None
         self.engine = engine      # LibtorrentEngine-like, or None
         self.pump_error: Exception | None = None
+        self.subtitle_urls: list = []
         self._pump_stop = threading.Event()
         self._pump_thread: threading.Thread | None = None
         self._stopped = False
@@ -569,7 +570,8 @@ def _launch_player(player, url: str, subtitle_urls):
 
 def play_magnet(magnet: str, file_index: int = 0, subtitle_urls=(), *,
                 engine_factory=None, player=None, bridge_factory=None,
-                wait: bool = False) -> PlaybackSession:
+                wait: bool = False,
+                embedded: bool = False) -> PlaybackSession:
     """Play one file of a magnet link through the range bridge.
 
     Defaults: ``LibtorrentEngine`` -> ``RangeBridge`` -> mpv with a
@@ -596,7 +598,9 @@ def play_magnet(magnet: str, file_index: int = 0, subtitle_urls=(), *,
     needed = []
     if engine_factory is None:
         needed.append("libtorrent")
-    if player is None:
+    if player is None and not embedded:
+        # Embedded mode hands the bridge URL to the in-page HTML5
+        # player; no external player process is launched (or needed).
         needed.append("mpv")
     _require(needed)
 
@@ -617,8 +621,11 @@ def play_magnet(magnet: str, file_index: int = 0, subtitle_urls=(), *,
         url = start() if callable(start) else bridge.url
         session = PlaybackSession(url, "playing",
                                   bridge=bridge, engine=engine)
+        session.subtitle_urls = list(subtitle_urls or ())
         session._start_pump()
-        session.process = _launch_player(player, url, subtitle_urls)
+        if not embedded:
+            session.process = _launch_player(player, url,
+                                             subtitle_urls)
     except BaseException:
         # Never leak a bridge/engine -- or the pump thread -- when a
         # later stage fails.  Release the original session: it owns
@@ -714,6 +721,7 @@ def play_stream(stream, **kw) -> PlaybackSession:
         + fields["subtitle_urls"]
     player = kw.get("player")
     wait = kw.pop("wait", False)
+    embedded = bool(kw.get("embedded", False))
 
     if fields["info_hash"]:
         file_index = kw.pop("file_index", None)
@@ -727,10 +735,13 @@ def play_stream(stream, **kw) -> PlaybackSession:
     if fields["url"]:
         url = _require_http_url(fields["url"], "stream url")
         _subtitle_args(subtitle_urls)
-        if player is None:
+        if player is None and not embedded:
             _require(["mpv"])
         session = PlaybackSession(url, "playing")
-        session.process = _launch_player(player, url, subtitle_urls)
+        session.subtitle_urls = list(subtitle_urls)
+        if not embedded:
+            session.process = _launch_player(player, url,
+                                             subtitle_urls)
         if wait:
             session.wait()
         return session

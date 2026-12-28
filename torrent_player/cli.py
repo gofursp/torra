@@ -64,7 +64,7 @@ def _play(args) -> int:
     except DependencyError as exc:
         _safe_print(f"torra: {exc}", file=sys.stderr)
         return 2
-    _safe_print(f"Memutar lewat {session.url} (Ctrl+C untuk berhenti)")
+    _safe_print("Memutar\u2026 (Ctrl+C untuk berhenti)")
     try:
         session.wait()
     except KeyboardInterrupt:

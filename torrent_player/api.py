@@ -22,6 +22,7 @@ require a session token (``Authorization: Bearer`` or the
 """
 from __future__ import annotations
 
+import re
 import threading
 from typing import Any, Callable, Mapping
 
@@ -51,6 +52,17 @@ def _item_dict(raw: Mapping[str, Any]) -> dict[str, Any]:
         "year": raw.get("year"),
         "genres": raw.get("genres") or [],
     }
+
+
+
+_URL_RE = re.compile(r"(?:https?://|magnet:\?)\S+")
+
+
+def _human_error(message: str) -> str:
+    """Error text safe to show in the UI: no raw URLs / magnets."""
+    text = _URL_RE.sub("", str(message))
+    text = re.sub(r"\s{2,}", " ", text).strip(" -:;,")
+    return text or "pemutaran gagal dimulai"
 
 
 class TorraApp:
@@ -295,8 +307,27 @@ class TorraApp:
 
     # -- playback --------------------------------------------------------
     def play(self, body: Mapping[str, Any]) -> dict:
+        """Start playback in the configured player.
+
+        Default (``player: embedded``): nothing external launches;
+        the response carries ``stream_url`` for the in-page HTML5
+        player only.  ``player: mpv`` (a Settings opt-in) launches
+        the external player and the response carries no URL at all,
+        so the UI never shows the local bridge address.  Errors are
+        sanitized the same way.
+        """
+        mode = str(self.state.settings.get("player")
+                   or "embedded").lower()
+        embedded = mode != "mpv"
         if self._playback_fn is not None:
-            return self._playback_fn(dict(body))
+            result = dict(self._playback_fn(
+                {**dict(body), "player": mode, "embedded": embedded}))
+            url = result.pop("url", None)
+            result.setdefault("status", "playing")
+            result["player"] = mode
+            if embedded and url:
+                result["stream_url"] = url
+            return result
         from .playback import (DependencyError, play_magnet, play_stream)
         subtitle_urls = body.get("subtitle_urls") or ()
         try:
@@ -304,21 +335,34 @@ class TorraApp:
                 session = play_magnet(
                     str(body["magnet"]),
                     file_index=int(body.get("file_index") or 0),
-                    subtitle_urls=tuple(subtitle_urls))
+                    subtitle_urls=tuple(subtitle_urls),
+                    embedded=embedded)
             elif isinstance(body.get("stream"), Mapping):
                 session = play_stream(dict(body["stream"]),
-                                      subtitle_urls=tuple(subtitle_urls))
+                                      subtitle_urls=tuple(subtitle_urls),
+                                      embedded=embedded)
             elif body.get("url"):
                 session = play_stream({"url": str(body["url"])},
-                                      subtitle_urls=tuple(subtitle_urls))
+                                      subtitle_urls=tuple(subtitle_urls),
+                                      embedded=embedded)
             else:
                 raise ApiError(400, "magnet, stream, or url is required")
         except DependencyError as exc:
-            raise ApiError(503, str(exc)) from exc
+            raise ApiError(503, _human_error(str(exc))) from exc
+        except ValueError as exc:
+            raise ApiError(400, _human_error(str(exc))) from exc
+        # One playback at a time: a new Putar replaces the old one
+        # (its bridge/engine are released, not leaked).
+        self.stop_playback()
         with self._lock:
             self._sessions.append(session)
-        return {"status": getattr(session, "status", "playing"),
-                "url": getattr(session, "url", None)}
+        result = {"status": getattr(session, "status", "playing"),
+                  "player": mode,
+                  "subtitles": list(
+                      getattr(session, "subtitle_urls", []) or [])}
+        if embedded and result["status"] == "playing":
+            result["stream_url"] = getattr(session, "url", None)
+        return result
 
     def stop_playback(self) -> int:
         with self._lock:

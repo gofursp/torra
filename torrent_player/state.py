@@ -136,7 +136,7 @@ DEFAULT_SETTINGS = {
     "subtitle_langs": ["ind", "eng"],
     "buffer_seconds": 60,
     "hwdec": True,
-    "player": "mpv",
+    "player": "embedded",  # embedded HTML5 player; "mpv" = external
     "theme": "dark",
     # Optional user TMDB API key; empty = keyless addon catalog.
     "tmdb_api_key": "",
@@ -174,9 +174,16 @@ def _validate_setting(key: str, value):
         if not isinstance(value, str):
             raise ValueError("tmdb_api_key must be a string")
         return value.strip()
-    if key in ("player", "theme"):
+    if key == "player":
+        if not isinstance(value, str) \
+                or value.strip().lower() not in ("embedded", "mpv"):
+            raise ValueError(
+                'player must be "embedded" (in-page player, the '
+                'default) or "mpv" (external player)')
+        return value.strip().lower()
+    if key == "theme":
         if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"{key} must be a non-empty string")
+            raise ValueError("theme must be a non-empty string")
         return value.strip()
     raise ValueError(f"unknown setting {key!r}; valid settings are "
                      f"{sorted(DEFAULT_SETTINGS)}")

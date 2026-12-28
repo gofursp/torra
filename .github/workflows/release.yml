@@ -186,19 +186,22 @@ jobs:
             if [ -z "${!v}" ]; then unset "$v"; fi
           done
           npm run tauri build -- --bundles "${{ matrix.bundles }}" \
-            --config '{"bundle":{"externalBin":["binaries/torra-server"]}}'
+            --config src-tauri/tauri.sidecar.conf.json
 
       - name: Build + bundle (Windows)
         if: runner.os == 'Windows'
         working-directory: apps/desktop
         shell: pwsh
         run: |
-          $bundle = @{ externalBin = @("binaries/torra-server") }
+          $configPath = "src-tauri/tauri.sidecar.conf.json"
           if ($env:TORRA_WIN_THUMBPRINT) {
-            $bundle["windows"] = @{ certificateThumbprint = $env:TORRA_WIN_THUMBPRINT }
+            $bundle = @{ externalBin = @("binaries/torra-server")
+                         windows = @{ certificateThumbprint = $env:TORRA_WIN_THUMBPRINT } }
+            $configPath = Join-Path $env:RUNNER_TEMP "torra-bundle.conf.json"
+            @{ bundle = $bundle } | ConvertTo-Json -Depth 5 |
+              Set-Content -Encoding utf8 $configPath
           }
-          $config = @{ bundle = $bundle } | ConvertTo-Json -Depth 5 -Compress
-          npm run tauri build -- --bundles "${{ matrix.bundles }}" --config $config
+          npm run tauri build -- --bundles "${{ matrix.bundles }}" --config $configPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload desktop bundles

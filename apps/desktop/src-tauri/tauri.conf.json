@@ -84,7 +84,7 @@
   },
   "identifier": "app.torra.desktop",
   "productName": "Torra",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "plugins": {
     "deep-link": {
       "desktop": {

@@ -18,6 +18,56 @@ def torraHasReleaseSigning = torraKeystore && torraKeystorePassword &&
         torraKeyAlias && torraKeyPassword &&
         file(torraKeystore).exists()
 
+// Native torrent engine (libtorrent via NDK/JNI, app/src/main/cpp).
+//
+// Opt-in heavy build: TORRA_BUILD_LIBTORRENT=on (env var or Gradle
+// property, e.g. -PTORRA_BUILD_LIBTORRENT=on) cross-compiles
+// libtorra_jni.so for arm64-v8a, armeabi-v7a and x86_64. The default
+// is off, so CI debug builds stay Java-only and fast with no NDK,
+// no CMake and no ~190 MB Boost download; magnets then report
+// honestly at runtime that the native engine is absent. Use
+// scripts/build-android-native.sh for the full native build.
+def torraBuildLibtorrentValue = System.getenv('TORRA_BUILD_LIBTORRENT') ?:
+        (project.findProperty('TORRA_BUILD_LIBTORRENT') ?: 'off')
+def torraBuildLibtorrent = torraBuildLibtorrentValue.toString()
+        .trim().toLowerCase() in ['on', 'true', '1', 'yes']
+
+// Pinned native sources, shared with scripts/fetch-native-deps.sh.
+def torraNativeProps = new Properties()
+file('../native-deps.properties').withInputStream {
+    torraNativeProps.load(it)
+}
+def torraLibtorrentVersion = torraNativeProps.getProperty('TORRA_LIBTORRENT_VERSION')
+def torraBoostVersion = torraNativeProps.getProperty('TORRA_BOOST_VERSION')
+def torraBoostUnderscore = torraBoostVersion.replace('.', '_')
+def torraNativeDepsDir = file('../.native-deps')
+def torraLibtorrentDir = new File(torraNativeDepsDir,
+        "libtorrent-rasterbar-${torraLibtorrentVersion}")
+def torraBoostDir = new File(torraNativeDepsDir,
+        "boost_${torraBoostUnderscore}")
+
+// Fetch + SHA-256-verify + extract the pinned libtorrent and Boost
+// sources into ../.native-deps (gitignored). Only wired into the
+// build when the native engine is on; runnable standalone anytime:
+//   gradle :app:fetchTorraNativeDeps
+tasks.register('fetchTorraNativeDeps', Exec) {
+    description = 'Fetch pinned libtorrent + Boost sources (checksum-verified)'
+    group = 'torra native'
+    workingDir = file('..')
+    commandLine 'sh', 'scripts/fetch-native-deps.sh',
+            torraNativeDepsDir.absolutePath
+    inputs.file(file('../native-deps.properties'))
+    inputs.file(file('../scripts/fetch-native-deps.sh'))
+    outputs.dir(torraLibtorrentDir)
+    outputs.dir(torraBoostDir)
+}
+if (torraBuildLibtorrent) {
+    // externalNativeBuild* tasks are created by AGP after evaluation;
+    // make every one of them fetch the sources first.
+    tasks.matching { it.name.startsWith('externalNativeBuild') }
+            .configureEach { dependsOn 'fetchTorraNativeDeps' }
+}
+
 android {
     namespace 'app.torra.android'
     compileSdk 34
@@ -35,6 +85,39 @@ android {
         // http://127.0.0.1:8765/ via the `torra_ui_url` intent extra,
         // or change this value. See apps/android/README.md.
         buildConfigField 'String', 'TORRA_UI_URL', '"http://10.0.2.2:8765/"'
+
+        // Whether libtorra_jni.so was compiled into this build.
+        // Runtime truth is TorrentEngine.isNativeAvailable(); this
+        // only records what the build intended.
+        buildConfigField 'boolean', 'TORRA_NATIVE_TORRENT_BUILT',
+                torraBuildLibtorrent ? 'true' : 'false'
+
+        if (torraBuildLibtorrent) {
+            ndk {
+                // Phone ABIs first, x86_64 for emulators/Chromebooks.
+                abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+            }
+            externalNativeBuild {
+                cmake {
+                    cppFlags '-std=c++17'
+                    arguments '-DANDROID_STL=c++_shared',
+                            "-DTORRA_LIBTORRENT_SOURCE_DIR=${torraLibtorrentDir.absolutePath}",
+                            "-DTORRA_BOOST_SOURCE_DIR=${torraBoostDir.absolutePath}"
+                }
+            }
+        }
+    }
+
+    if (torraBuildLibtorrent) {
+        externalNativeBuild {
+            cmake {
+                path = file('src/main/cpp/CMakeLists.txt')
+                version = '3.22.1'
+            }
+        }
+        // libc++_shared.so (c++_shared STL) is packaged per ABI by
+        // AGP automatically; no other dependency ships native libs,
+        // so no packaging pickFirsts are needed.
     }
 
     signingConfigs {
@@ -74,9 +157,9 @@ dependencies {
     // lets PlaybackService own playback in the foreground with a
     // media notification. The catalog stays a plain Activity + WebView.
     //
-    // Still missing (see README): libtorrent as a native (NDK/JNI)
-    // library per ABI, resolving magnet URIs into stream URLs (custom
-    // DataSource or local range-bridge HTTP) for ExoPlayer to open.
+    // Magnet URIs resolve through TorrentEngine (libtorrent/JNI) +
+    // TorrentRangeBridge (local range HTTP) in PlaybackService when
+    // TORRA_BUILD_LIBTORRENT=on; see README for the native build.
     implementation 'androidx.media3:media3-exoplayer:1.4.1'
     implementation 'androidx.media3:media3-ui:1.4.1'
     implementation 'androidx.media3:media3-session:1.4.1'

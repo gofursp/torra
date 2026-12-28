@@ -17,5 +17,10 @@
 -keep class app.torra.android.PlayerActivity { *; }
 -keep class app.torra.android.PlaybackService { *; }
 
-# When the libtorrent JNI bridge lands, add -keep rules for its
-# native-method classes here.
+# The libtorrent JNI bridge (torra_jni.cpp) resolves native methods
+# by class + method name, so TorrentEngine's native declarations must
+# keep their names and signatures.
+-keep class app.torra.android.TorrentEngine { *; }
+-keepclassmembers class app.torra.android.TorrentEngine {
+    native <methods>;
+}

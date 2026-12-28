@@ -4,7 +4,9 @@
     <string name="player_label">Torra Player</string>
 
     <string name="player_no_stream">No stream to play yet.\nOpen a title from the catalog, or use a torra://play?url=… link.</string>
-    <string name="player_magnet_pending">Magnet received:\n%1$s\n\nThe native torrent engine is not connected in this build yet, so a magnet alone cannot be played. Playback needs a resolved stream URL (for example the local range-bridge URL) via torra://play?url=… or the catalog.</string>
+    <string name="player_magnet_pending">Magnet received:\n%1$s\n\nResolving torrent metadata and buffering the first pieces…</string>
+    <string name="player_magnet_no_native">Magnet received:\n%1$s\n\nThe native torrent engine (libtorra_jni.so) is not in this build, so a magnet alone cannot be played here. Rebuild with TORRA_BUILD_LIBTORRENT=on, or play a resolved stream URL via torra://play?url=… or the catalog.\n%2$s</string>
+    <string name="player_magnet_failed">Magnet playback failed.\n%1$s</string>
     <string name="player_unsupported_url">This URL cannot be played directly:\n%1$s\n\nSupported stream URLs are http, https, content and file. Cleartext http is only allowed to 127.0.0.1, localhost and 10.0.2.2.</string>
     <string name="player_error">Playback error (%1$s)\n%2$s</string>
     <string name="player_ended">Playback finished.</string>

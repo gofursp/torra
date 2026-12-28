@@ -7,7 +7,9 @@ Checks (stdlib only; PyYAML used when available):
      the corresponding bundle section in tauri.conf.json (no drift).
   3. macOS entitlements.plist parses as a plist dict.
   4. WiX fragment template is well-formed XML.
-  5. Sidecar entry/spec/build script compile as Python.
+  5. Sidecar entry/spec/build script and vendor fetch script compile
+     as Python; packaging/vendor/manifest.json is a valid pinned
+     manifest (https URLs, SHA-256 pins, documented unavailability).
   6. .github/workflows/release.yml (and ci.yml) parse as YAML. Without
      PyYAML a minimal structural check runs instead and says so.
   7. Android release signing stays env-driven (no hardcoded keystore).
@@ -109,6 +111,8 @@ def main() -> int:
     for rel in ("packaging/sidecar/torra_server.py",
                 "packaging/sidecar/torra-server.spec",
                 "packaging/sidecar/build-sidecar.py",
+                "packaging/sidecar/vendor_runtime_hook.py",
+                "packaging/vendor/fetch-vendor.py",
                 "packaging/validate_packaging.py"):
         try:
             py_compile.compile(str(REPO / rel), doraise=True)
@@ -155,7 +159,35 @@ def main() -> int:
               f"RELEASE_TAG {tag} matches tauri.conf version "
               f"{conf.get('version')}")
 
-    scanned = list((REPO / "packaging").rglob("*")) + [
+    # Vendor manifest: reuse fetch-vendor.py's own validation so the
+    # two can never disagree about what a valid pin looks like.
+    vendor_manifest = REPO / "packaging/vendor/manifest.json"
+    check(vendor_manifest.is_file(), "packaging/vendor/manifest.json exists")
+    if vendor_manifest.is_file():
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "fetch_vendor", REPO / "packaging/vendor/fetch-vendor.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.load_manifest(vendor_manifest)
+            check(True, "vendor manifest pins are valid "
+                        "(https + sha256 / documented unavailable)")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"vendor manifest invalid ({exc})")
+    release_text = (REPO / ".github/workflows/release.yml").read_text(
+        encoding="utf-8")
+    check("fetch-vendor.py" in release_text
+          and release_text.index("fetch-vendor.py")
+          < release_text.index("build-sidecar.py"),
+          "release.yml fetches vendor artifacts before sidecar build")
+
+    scanned = [
+        p for p in (REPO / "packaging").rglob("*")
+        # Downloaded vendor binaries/caches are not source files.
+        if "vendor/dist" not in p.as_posix()
+        and "vendor/.cache" not in p.as_posix()
+    ] + [
         REPO / ".github/workflows/release.yml",
         SRC_TAURI / "tauri.conf.json",
         REPO / "apps/android/app/build.gradle",

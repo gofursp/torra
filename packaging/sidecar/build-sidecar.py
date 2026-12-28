@@ -4,6 +4,14 @@
 Usage:
     python packaging/sidecar/build-sidecar.py [--triple TRIPLE]
                                               [--skip-smoke-test]
+                                              [--no-vendor]
+                                              [--vendor-dir DIR]
+
+Vendor bundling: if packaging/vendor/dist/<platform>/ exists (see
+packaging/vendor/fetch-vendor.py), the pinned libtorrent module and
+mpv binary are frozen into the sidecar. Without it the build is the
+plain stdlib-only sidecar, exactly as before. --no-vendor forces the
+plain build even when a vendor dist is present.
 
 Requires PyInstaller in the current interpreter
 (``pip install "pyinstaller>=6,<7"``). PyInstaller cannot
@@ -23,6 +31,8 @@ keep working.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import platform
 import shutil
 import subprocess
@@ -34,6 +44,35 @@ SPEC = REPO_ROOT / "packaging" / "sidecar" / "torra-server.spec"
 BINARIES_DIR = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "binaries"
 WORK_DIR = REPO_ROOT / "packaging" / "sidecar" / "build"
 DIST_DIR = REPO_ROOT / "packaging" / "sidecar" / "dist"
+VENDOR_DIST_ROOT = REPO_ROOT / "packaging" / "vendor" / "dist"
+
+
+def vendor_label() -> str | None:
+    system = platform.system()
+    arm = platform.machine().lower() in {"arm64", "aarch64"}
+    if system == "Windows" and not arm:
+        return "windows-x64"
+    if system == "Linux" and not arm:
+        return "linux-x64"
+    if system == "Darwin" and arm:
+        return "macos-arm64"
+    return None
+
+
+def describe_vendor(vendor_dir: Path) -> str:
+    stamp = vendor_dir / ".vendor-stamp.json"
+    try:
+        artifacts = json.loads(
+            stamp.read_text(encoding="utf-8"))["artifacts"]
+    except (OSError, ValueError, KeyError):
+        return f"vendor dist {vendor_dir} (no readable stamp)"
+    parts = []
+    for key, art in sorted(artifacts.items()):
+        if art.get("status") == "unavailable":
+            parts.append(f"{key}: unavailable (system copy used)")
+        else:
+            parts.append(f"{key} {art.get('version', '?')}")
+    return f"vendor dist {vendor_dir}: " + ", ".join(parts)
 
 
 def detect_triple() -> str:
@@ -56,6 +95,12 @@ def main() -> int:
                          "(default: detect from this machine)")
     ap.add_argument("--skip-smoke-test", action="store_true",
                     help="do not run the built binary with --help")
+    ap.add_argument("--no-vendor", action="store_true",
+                    help="build without bundled libtorrent/mpv even "
+                         "if packaging/vendor/dist exists")
+    ap.add_argument("--vendor-dir", type=Path, default=None,
+                    help="vendor dist directory to bundle from "
+                         "(default: packaging/vendor/dist/<platform>)")
     args = ap.parse_args()
 
     try:
@@ -75,8 +120,27 @@ def main() -> int:
         "--distpath", str(DIST_DIR),
         str(SPEC),
     ]
+    env = dict(os.environ)
+    if args.no_vendor:
+        env["TORRA_NO_VENDOR"] = "1"
+        env.pop("TORRA_VENDOR_DIR", None)
+        print("build-sidecar: vendor bundling disabled (--no-vendor)")
+    else:
+        label = vendor_label()
+        vendor_dir = args.vendor_dir or (
+            VENDOR_DIST_ROOT / label if label else None)
+        if vendor_dir is not None and vendor_dir.is_dir():
+            env["TORRA_VENDOR_DIR"] = str(vendor_dir)
+            env.pop("TORRA_NO_VENDOR", None)
+            print(f"build-sidecar: bundling {describe_vendor(vendor_dir)}")
+        else:
+            env.pop("TORRA_VENDOR_DIR", None)
+            print("build-sidecar: no vendor dist found; building "
+                  "without bundled libtorrent/mpv (run "
+                  "packaging/vendor/fetch-vendor.py first to bundle "
+                  "them)")
     print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, check=True, cwd=REPO_ROOT)
+    subprocess.run(cmd, check=True, cwd=REPO_ROOT, env=env)
 
     built = DIST_DIR / f"torra-server{exe_suffix}"
     if not built.is_file():

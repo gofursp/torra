@@ -43,9 +43,10 @@
                torra://play?url=<encoded stream url>&title=...
                torra://magnet?uri=<encoded magnet uri>
                magnet:?xt=...            (raw magnet VIEW intent)
-             A magnet without a resolved stream URL is received and
-             reported, not played: the native torrent engine that
-             would resolve it is not wired up yet. -->
+             A magnet is resolved by PlaybackService through the
+             native torrent engine + local range bridge when
+             libtorra_jni.so is in the build; without it the player
+             reports that honestly instead of playing. -->
         <activity
             android:name=".PlayerActivity"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"

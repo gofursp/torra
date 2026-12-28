@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 /tmp/
 cache/
+# Downloaded vendor artifacts (packaging/vendor/fetch-vendor.py);
+# only manifest.json + fetch-vendor.py are committed.
+packaging/vendor/dist/
+packaging/vendor/.cache/
+packaging/sidecar/build/
+packaging/sidecar/dist/

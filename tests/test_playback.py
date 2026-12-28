@@ -225,6 +225,314 @@ class TestDependencies(PlaybackTestCase):
                           mpv_adapter._missing_mpv_message())
 
 
+# -------------------------------------------------------- runtime discovery
+class TestRuntimeDiscovery(unittest.TestCase):
+    """Bundled mpv/libtorrent are found before any system install."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.exe_dir = root / "app"
+        self.meipass = root / "meipass"
+        self.exe_dir.mkdir()
+        self.meipass.mkdir()
+
+        env_patcher = mock.patch.dict(os.environ)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("TORRA_MPV_PATH", None)
+        os.environ.pop("TORRA_VENDOR_MPV", None)
+        os.environ.pop("TORRA_LIBTORRENT_PATH", None)
+
+        exe_patcher = mock.patch.object(
+            sys, "executable", str(self.exe_dir / "torra-server"))
+        exe_patcher.start()
+        self.addCleanup(exe_patcher.stop)
+        if hasattr(sys, "_MEIPASS"):  # not frozen in tests, but be safe
+            saved = sys._MEIPASS
+            del sys._MEIPASS
+            self.addCleanup(setattr, sys, "_MEIPASS", saved)
+
+        saved_path = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(
+            slice(None), saved_path))
+        self._saved_libtorrent = sys.modules.pop("libtorrent", None)
+        self.addCleanup(self._restore_libtorrent)
+        saved_error = playback._libtorrent_load_error
+        self.addCleanup(
+            setattr, playback, "_libtorrent_load_error", saved_error)
+
+    def _restore_libtorrent(self):
+        sys.modules.pop("libtorrent", None)
+        if self._saved_libtorrent is not None:
+            sys.modules["libtorrent"] = self._saved_libtorrent
+
+    def _reset_libtorrent(self):
+        sys.modules.pop("libtorrent", None)
+        playback._libtorrent_load_error = None
+
+    def make_mpv(self, directory, name=None, executable=True):
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        if name is None:
+            name = "mpv.exe" if sys.platform.startswith("win") else "mpv"
+        path = directory / name
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        path.chmod(0o755 if executable else 0o644)
+        return path
+
+    def make_libtorrent(self, directory, marker):
+        package = Path(directory) / "libtorrent"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text(
+            f"MARKER = {marker!r}\n", encoding="utf-8")
+        return package
+
+    # -- mpv ---------------------------------------------------------
+    def test_mpv_env_file_wins_over_bundled_and_path(self):
+        env_mpv = self.make_mpv(Path(self._tmp.name) / "elsewhere")
+        self.make_mpv(self.meipass)
+        self.make_mpv(self.exe_dir)
+        os.environ["TORRA_MPV_PATH"] = str(env_mpv)
+        with mock.patch.object(sys, "_MEIPASS", str(self.meipass),
+                               create=True), \
+                mock.patch.object(playback.shutil, "which",
+                                  return_value="/usr/bin/mpv"):
+            self.assertEqual(playback.find_mpv(), str(env_mpv))
+
+    def test_mpv_env_directory(self):
+        env_dir = Path(self._tmp.name) / "mpv-home"
+        env_mpv = self.make_mpv(env_dir)
+        os.environ["TORRA_MPV_PATH"] = str(env_dir)
+        self.assertEqual(playback.find_mpv(), str(env_mpv))
+
+    def test_mpv_meipass_before_exe_dir_and_path(self):
+        bundled = self.make_mpv(self.meipass)
+        self.make_mpv(self.exe_dir)
+        with mock.patch.object(sys, "_MEIPASS", str(self.meipass),
+                               create=True), \
+                mock.patch.object(playback.shutil, "which",
+                                  return_value="/usr/bin/mpv"):
+            self.assertEqual(playback.find_mpv(), str(bundled))
+
+    def test_mpv_next_to_executable_before_path(self):
+        bundled = self.make_mpv(self.exe_dir)
+        with mock.patch.object(playback.shutil, "which",
+                               return_value="/usr/bin/mpv"):
+            self.assertEqual(playback.find_mpv(), str(bundled))
+
+    def test_mpv_in_binaries_subdir_next_to_executable(self):
+        bundled = self.make_mpv(self.exe_dir / "binaries")
+        with mock.patch.object(playback.shutil, "which",
+                               return_value="/usr/bin/mpv"):
+            self.assertEqual(playback.find_mpv(), str(bundled))
+
+    def test_mpv_vendor_layout_in_meipass_and_vendor_env(self):
+        # The sidecar freezes vendor mpv under vendor/mpv/ in the
+        # PyInstaller bundle; discovery must find it there (and via
+        # the runtime hook's TORRA_VENDOR_MPV) before PATH.
+        bundled = self.make_mpv(self.meipass / "vendor" / "mpv")
+        with mock.patch.object(sys, "_MEIPASS", str(self.meipass),
+                               create=True), \
+                mock.patch.object(playback.shutil, "which",
+                                  return_value="/usr/bin/mpv"):
+            self.assertEqual(playback.find_mpv(), str(bundled))
+        os.environ["TORRA_VENDOR_MPV"] = str(bundled)
+        self.assertEqual(playback.find_mpv(), str(bundled))
+
+    def test_libtorrent_vendor_pkg_layout_beside_exe(self):
+        self.make_libtorrent(
+            self.exe_dir / "vendor" / "libtorrent-pkg", "vendor-pkg")
+        self.assertTrue(playback.libtorrent_available())
+        self.assertEqual(playback.load_libtorrent().MARKER,
+                         "vendor-pkg")
+
+    def test_mpv_path_fallback_and_absent(self):
+        with mock.patch.object(playback.shutil, "which",
+                               return_value="/usr/bin/mpv"):
+            self.assertEqual(playback.find_mpv(), "/usr/bin/mpv")
+        with mock.patch.object(playback.shutil, "which",
+                               return_value=None):
+            self.assertIsNone(playback.find_mpv())
+        # An explicit env mapping without PATH never consults the
+        # real environment's PATH.
+        with mock.patch.object(playback.shutil, "which") as which:
+            self.assertIsNone(playback.find_mpv(env={}))
+            which.assert_not_called()
+
+    def test_mpv_invalid_env_override_falls_through_to_bundled(self):
+        bundled = self.make_mpv(self.exe_dir)
+        os.environ["TORRA_MPV_PATH"] = str(
+            Path(self._tmp.name) / "does-not-exist")
+        self.assertEqual(playback.find_mpv(), str(bundled))
+
+    @unittest.skipIf(sys.platform.startswith("win"),
+                     "POSIX executable bit")
+    def test_mpv_non_executable_bundled_file_is_skipped(self):
+        self.make_mpv(self.exe_dir, executable=False)
+        with mock.patch.object(playback.shutil, "which",
+                               return_value="/usr/bin/mpv"):
+            self.assertEqual(playback.find_mpv(), "/usr/bin/mpv")
+
+    def test_mpv_windows_exe_name(self):
+        self.make_mpv(self.exe_dir, name="mpv")
+        bundled = self.make_mpv(self.exe_dir, name="mpv.exe")
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertEqual(playback.find_mpv(), str(bundled))
+
+    def test_mpv_adapter_plays_with_bundled_binary(self):
+        bundled = self.make_mpv(Path(self._tmp.name) / "bundled")
+        os.environ["TORRA_MPV_PATH"] = str(bundled)
+        proc = FakeProc(finish_on_wait=False)
+        with mock.patch.object(mpv_adapter.subprocess, "Popen",
+                               return_value=proc) as popen:
+            result = mpv_adapter.play("http://127.0.0.1:9/stream",
+                                      ["--sub-file=x"])
+        self.assertIs(result, proc)
+        argv = popen.call_args[0][0]
+        self.assertEqual(argv[0], str(bundled))
+        self.assertEqual(argv[1:1 + len(mpv_adapter.MPV_ARGS)],
+                         mpv_adapter.MPV_ARGS)
+        self.assertEqual(argv[-2:],
+                         ["--sub-file=x", "http://127.0.0.1:9/stream"])
+
+    def test_mpv_adapter_missing_message_mentions_bundled(self):
+        with mock.patch.object(mpv_adapter, "find_mpv",
+                               return_value=None):
+            with self.assertRaises(RuntimeError) as cm:
+                mpv_adapter.play("http://127.0.0.1:9/stream")
+        self.assertIn("no bundled mpv copy is present yet",
+                      str(cm.exception))
+        self.assertIn("TORRA_MPV_PATH", str(cm.exception))
+
+    # -- libtorrent ----------------------------------------------------
+    def test_check_dependencies_counts_bundled_copies(self):
+        self.make_mpv(self.exe_dir)
+        self.make_libtorrent(self.exe_dir, "beside-exe")
+        deps = check_dependencies()
+        self.assertEqual(deps, {"libtorrent": True, "mpv": True})
+        # Presence check only: libtorrent must not be imported.
+        self.assertNotIn("libtorrent", sys.modules)
+
+    def test_load_libtorrent_from_env_directory(self):
+        env_dir = Path(self._tmp.name) / "lt-home"
+        self.make_libtorrent(env_dir, "from-env")
+        os.environ["TORRA_LIBTORRENT_PATH"] = str(env_dir)
+        module = playback.load_libtorrent()
+        self.assertEqual(module.MARKER, "from-env")
+        self.assertIn(str(env_dir), sys.path)
+
+    def test_load_libtorrent_env_package_dir_and_module_file(self):
+        package = self.make_libtorrent(
+            Path(self._tmp.name) / "pkg-home", "package-dir")
+        os.environ["TORRA_LIBTORRENT_PATH"] = str(package)
+        self.assertEqual(playback.load_libtorrent().MARKER,
+                         "package-dir")
+
+        self._reset_libtorrent()
+        module_file = Path(self._tmp.name) / "libtorrent.py"
+        module_file.write_text("MARKER = 'module-file'\n",
+                               encoding="utf-8")
+        os.environ["TORRA_LIBTORRENT_PATH"] = str(module_file)
+        self.assertEqual(playback.load_libtorrent().MARKER,
+                         "module-file")
+
+    def test_load_libtorrent_bundled_beside_exe_and_meipass(self):
+        self.make_libtorrent(self.exe_dir, "beside-exe")
+        self.assertEqual(playback.load_libtorrent().MARKER,
+                         "beside-exe")
+
+        self._reset_libtorrent()
+        self.make_libtorrent(self.meipass, "in-meipass")
+        with mock.patch.object(sys, "_MEIPASS", str(self.meipass),
+                               create=True):
+            # _MEIPASS is searched before the executable folder.
+            self.assertEqual(playback.load_libtorrent().MARKER,
+                             "in-meipass")
+
+    def test_load_libtorrent_env_wins_over_bundled(self):
+        self.make_libtorrent(self.exe_dir, "beside-exe")
+        env_dir = Path(self._tmp.name) / "lt-home"
+        self.make_libtorrent(env_dir, "from-env")
+        os.environ["TORRA_LIBTORRENT_PATH"] = str(env_dir)
+        self.assertEqual(playback.load_libtorrent().MARKER, "from-env")
+
+    def test_broken_bundled_libtorrent_does_not_crash(self):
+        package = Path(self._tmp.name) / "broken" / "libtorrent"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text(
+            "raise ImportError('boom-arch')\n", encoding="utf-8")
+        os.environ["TORRA_LIBTORRENT_PATH"] = str(package.parent)
+        module = playback.load_libtorrent()  # must not raise
+        # Either no system copy exists (None) or the system copy was
+        # used instead of the broken bundled one.
+        self.assertFalse(hasattr(module, "MARKER"))
+        if module is None:
+            self.assertIn("boom-arch",
+                          repr(playback._libtorrent_load_error))
+            self.assertIn("boom-arch",
+                          lt_adapter._missing_libtorrent_message())
+
+    def test_libtorrent_adapter_retries_discovery(self):
+        # lt was None at import time; the env override appearing
+        # afterwards must still be picked up by the engine.
+        module_file = Path(self._tmp.name) / "libtorrent.py"
+        module_file.write_text(
+            "import types\n"
+            "class _File:\n"
+            "    offset = 0\n"
+            "    size = 1024\n"
+            "class _Info:\n"
+            "    def piece_length(self): return 256\n"
+            "    def num_pieces(self): return 4\n"
+            "    def files(self):\n"
+            "        return types.SimpleNamespace(\n"
+            "            at=lambda index: _File())\n"
+            "class _Handle:\n"
+            "    def status(self):\n"
+            "        return types.SimpleNamespace(has_metadata=True)\n"
+            "    def torrent_file(self): return _Info()\n"
+            "    def set_piece_deadline(self, piece, ms): pass\n"
+            "class _Params:\n"
+            "    save_path = None\n"
+            "    flags = 0\n"
+            "class session:\n"
+            "    def __init__(self, settings): pass\n"
+            "    def add_torrent(self, params): return _Handle()\n"
+            "    def remove_torrent(self, handle): pass\n"
+            "def parse_magnet_uri(magnet): return _Params()\n"
+            "torrent_flags = types.SimpleNamespace(\n"
+            "    sequential_download=1)\n",
+            encoding="utf-8")
+        os.environ["TORRA_LIBTORRENT_PATH"] = str(module_file)
+        with mock.patch.object(lt_adapter, "lt", None):
+            engine = lt_adapter.LibtorrentEngine(MAGNET)
+            try:
+                self.assertEqual(engine.store.file_length, 1024)
+            finally:
+                engine.close()
+
+    def test_libtorrent_missing_message_mentions_bundled(self):
+        playback._libtorrent_load_error = None
+        message = lt_adapter._missing_libtorrent_message()
+        self.assertIn("no bundled libtorrent copy is present yet",
+                      message)
+        self.assertIn("TORRA_LIBTORRENT_PATH", message)
+
+    # -- error wording ---------------------------------------------------
+    def test_dependency_error_mentions_bundled_not_present(self):
+        message = str(DependencyError(["libtorrent", "mpv"]))
+        self.assertIn("no bundled mpv copy is present yet", message)
+        self.assertIn("no bundled libtorrent copy is present yet",
+                      message)
+        self.assertIn("TORRA_MPV_PATH", message)
+        self.assertIn("TORRA_LIBTORRENT_PATH", message)
+        mpv_only = str(DependencyError(["mpv"]))
+        self.assertIn("TORRA_MPV_PATH", mpv_only)
+        self.assertNotIn("TORRA_LIBTORRENT_PATH", mpv_only)
+
+
 # --------------------------------------------------------------- play_magnet
 class TestPlayMagnet(PlaybackTestCase):
     def test_end_to_end_with_fakes(self):

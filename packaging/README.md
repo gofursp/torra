@@ -22,11 +22,17 @@ packaging/
 │   ├── tauri.bundle.json      dmg bundle fragment (mirror)
 │   ├── entitlements.plist     hardened-runtime entitlements (wired)
 │   └── README.md
-└── sidecar/
-    ├── torra_server.py        entry point of the torra-server binary
-    ├── torra-server.spec      PyInstaller spec (onefile, console)
-    ├── build-sidecar.py       build + place binary for Tauri externalBin
-    └── README.md
+├── sidecar/
+│   ├── torra_server.py        entry point of the torra-server binary
+│   ├── torra-server.spec      PyInstaller spec (onefile, console)
+│   ├── build-sidecar.py       build + place binary for Tauri externalBin
+│   ├── vendor_runtime_hook.py puts bundled mpv on PATH at startup
+│   └── README.md
+└── vendor/
+    ├── manifest.json          pinned libtorrent + mpv artifacts
+    ├── fetch-vendor.py        download + SHA-256 verify + extract
+    ├── dist/<platform>/       fetched artifacts (gitignored)
+    └── .cache/                downloaded archives (gitignored)
 .github/workflows/release.yml  tag v* -> matrix build -> GitHub Release
 ```
 
@@ -54,6 +60,76 @@ npm run tauri build -- --bundles deb,appimage \
 For a local release-style build, do the same: run
 `python packaging/sidecar/build-sidecar.py`, then the command above
 with your OS bundle list (`nsis,msi` / `deb,appimage` / `dmg`).
+
+## Vendor bundling: libtorrent + mpv (phase 4)
+
+The sidecar can freeze in the two native playback dependencies so
+users do not have to install them:
+
+| Platform | libtorrent | mpv |
+| --- | --- | --- |
+| windows-x64 | 2.1.3 wheel, CPython 3.12, from PyPI | 0.42.0 x86_64 full build, official mpv-player/mpv GitHub release |
+| linux-x64 | 2.1.3 wheel, CPython 3.12 manylinux_2_17, from PyPI | **not bundled** — no official standalone Linux artifact exists (see below); system mpv is used |
+| macos-arm64 | 2.1.3 wheel, CPython 3.12 macosx_15_0 arm64, from PyPI | 0.42.0 macOS 15 arm64 build, official mpv-player/mpv GitHub release |
+
+`packaging/vendor/manifest.json` pins, per platform, the exact
+version, official download URL, size, and SHA-256 of each artifact.
+Every pin was verified by downloading the artifact from the official
+source and hashing it locally (libtorrent hashes also match the
+digests PyPI publishes). `fetch-vendor.py` is fail-closed: a hash or
+size mismatch deletes the download and aborts; extraction rejects
+absolute paths, `..` traversal, and link entries.
+
+```sh
+python packaging/vendor/fetch-vendor.py            # this platform
+python packaging/vendor/fetch-vendor.py --all      # all three
+python packaging/vendor/fetch-vendor.py --check    # manifest vs dist, no network
+python packaging/sidecar/build-sidecar.py          # bundles vendor/dist if present
+python packaging/sidecar/build-sidecar.py --no-vendor   # plain sidecar
+```
+
+Fetch is idempotent (a stamp file in `dist/<platform>/` makes
+re-runs a no-op) and stdlib-only. The release workflow runs fetch +
+`--check` on each desktop runner before building the sidecar, so
+release bundles always carry the pinned artifacts; a hash mismatch
+fails the release job rather than shipping unverified binaries.
+Without a vendor dist, `build-sidecar.py` builds exactly the old
+stdlib-only sidecar.
+
+How the frozen bundle finds them at runtime: both land under
+`vendor/` in the bundle (`vendor/libtorrent-pkg/` with the wheel
+layout preserved, including the macOS `libtorrent.dylibs/` sibling;
+`vendor/mpv/`), exactly where `torrent_player.playback` discovery
+looks first, and `sidecar/vendor_runtime_hook.py` also prepends the
+bundled mpv directory to `PATH`. A system mpv/libtorrent remains the
+fallback when nothing is bundled.
+
+Honest limits:
+
+- **Linux mpv is not bundled.** The official mpv release publishes
+  Windows and macOS binaries only; mpv.io directs Linux users to
+  distribution packages, and there is no standalone official Linux
+  artifact to pin and hash. The manifest records this as
+  `unavailable` with the reason instead of substituting an unofficial
+  build. Linux users still need `apt install mpv` (or equivalent);
+  libtorrent *is* bundled on Linux.
+- **Bundled macOS artifacts need macOS 15+.** The pinned mpv asset
+  is the macOS 15 arm64 build and the libtorrent 2.1.3 cp312 wheel
+  is `macosx_15_0_arm64` (no macosx_14 wheel is published), even
+  though the app bundle's `minimumSystemVersion` is 11.0. On macOS
+  11–14 the app launches but bundled playback dependencies will not
+  load; a system mpv/libtorrent would be needed there.
+- **Licensing:** the Windows mpv *full* build is GPL (its
+  `LICENSE.GPL` ships inside the frozen bundle under `vendor/mpv/`);
+  libtorrent is BSD-licensed as declared on PyPI. Redistributing
+  release bundles must keep those license texts/notices.
+- **Windows/macOS vendor builds are not yet runtime-verified** on
+  those OSes; the Linux libtorrent bundle is. First release run on
+  each runner is the real test (the sidecar smoke test only checks
+  `--help`).
+- Bumping a pin means downloading the new artifact from the official
+  source, hashing it, and updating `manifest.json` in the same
+  change — never copy a hash from a third-party listing alone.
 
 ## Cutting a release
 
@@ -102,7 +178,7 @@ keystore, PFX, or .p12.
 
 - **No cross-building.** Each installer is built on its own OS runner;
   PyInstaller sidecars likewise. That is why the workflow is a matrix.
-- **macOS is Apple Silicon only.** `macos-14` runners are arm64 and
+- **macOS is Apple Silicon only.** `macos-latest` runners are arm64 and
   GitHub no longer offers a reliable Intel runner. Intel Macs get no
   build until a universal2 sidecar + universal Tauri target are set
   up. `minimumSystemVersion` is 11.0 (first Apple Silicon macOS).
@@ -119,11 +195,11 @@ keystore, PFX, or .p12.
   Tauri CI recipe, but no certificate has been run through them yet.
   EV certificates on hardware tokens and Azure Trusted Signing are
   not supported by the PFX path.
-- **The sidecar does not include libtorrent or mpv.** Catalog, UI,
-  and API work from the bundle alone; actual torrent playback still
-  needs those installed on the user's machine (see root README).
-  The desktop shell also does not spawn the sidecar yet — bundling
-  it is packaging groundwork; wiring the spawn is app work.
+- **libtorrent/mpv bundling follows the vendor table above** (Linux
+  mpv and macOS <15 still rely on system copies). Runtime discovery
+  looks for bundled copies first (`TORRA_MPV_PATH` /
+  `TORRA_LIBTORRENT_PATH`, the PyInstaller bundle dir, next to the
+  executable/sidecar, then `PATH` / system packages).
 - **Icons are placeholders** (see `apps/desktop/README.md`); replace
   before a public release. There is still no `package-lock.json` /
   `Cargo.lock`, so CI uses `npm install`, not `npm ci`.

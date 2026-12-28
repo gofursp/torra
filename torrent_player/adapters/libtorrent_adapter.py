@@ -3,6 +3,13 @@
 Applies PieceScheduler plans via set_piece_deadline/piece_priority and
 feeds finished pieces into MemoryPieceStore. Not imported by the core,
 so the core stays testable without libtorrent installed.
+
+The module itself is located by
+:func:`torrent_player.playback.load_libtorrent`:
+``TORRA_LIBTORRENT_PATH`` first, then a bundled copy (PyInstaller
+bundle dir, next to the executable/sidecar), and only then the
+system Python packages -- so a packaged build that ships libtorrent
+needs no manual install.
 """
 from __future__ import annotations
 
@@ -11,13 +18,12 @@ import sys
 import tempfile
 import time
 
-try:
-    import libtorrent as lt
-except ImportError:  # pragma: no cover
-    lt = None
-
+from .. import playback as _playback
+from ..playback import LIBTORRENT_PATH_ENV, load_libtorrent
 from ..scheduler import PieceScheduler
 from ..store import MemoryPieceStore
+
+lt = load_libtorrent()
 
 # Seconds to wait for magnet metadata before giving up.  A magnet
 # with no reachable peers would otherwise block here forever.
@@ -33,7 +39,20 @@ def _missing_libtorrent_message() -> str:
         hint = "sudo apt install python3-libtorrent"
     else:
         hint = "pip install libtorrent"
-    return f"libtorrent not installed (install with: {hint})"
+    message = ("libtorrent not found: no bundled libtorrent copy "
+               f"is present yet (searched {LIBTORRENT_PATH_ENV}, "
+               "the PyInstaller bundle dir, and next to the "
+               "executable/sidecar before the system Python "
+               f"packages); install with: {hint}")
+    load_error = _playback._libtorrent_load_error
+    if isinstance(load_error, ModuleNotFoundError) \
+            and load_error.name == "libtorrent":
+        load_error = None  # simply absent, not broken
+    if load_error is not None:
+        # A copy was found but would not import (wrong arch, broken
+        # shared library): say so instead of "not installed".
+        message += f"; last import error: {load_error!r}"
+    return message
 
 
 class LibtorrentEngine:
@@ -53,6 +72,10 @@ class LibtorrentEngine:
             raise ValueError(
                 "metadata_timeout must be a positive number of "
                 f"seconds or None: {metadata_timeout!r}")
+        if lt is None:
+            # Retry discovery: the env override / bundled copy may
+            # only have appeared after this module was imported.
+            globals()["lt"] = load_libtorrent()
         if lt is None:
             raise RuntimeError(_missing_libtorrent_message())
         if save_path is None:

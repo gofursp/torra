@@ -11,6 +11,12 @@ Android app for Torra, in plain Java (no Kotlin):
   playing, and posts the media notification. Closing or backgrounding
   the player screen does not stop playback; the notification (tap to
   reopen the player) is the control surface.
+- **Torrent engine** (opt-in native build, see below):
+  `TorrentEngine` (libtorrent via JNI, `app/src/main/cpp/`) plus
+  `TorrentRangeBridge`, a local `127.0.0.1` HTTP range server that
+  turns ExoPlayer range requests into piece demand, mirroring
+  `torrent_player/range_bridge.py`. `PlaybackService` owns both, so
+  magnet playback survives the player screen closing.
 
 Media3 is pinned to the stable **1.4.1** line
 (`media3-exoplayer`, `media3-ui`, `media3-session` in
@@ -24,7 +30,7 @@ All entry points are normalized by `PlaybackRequest`:
 
    ```js
    TorraNative.play(streamUrl, title);        // resolved stream URL
-   TorraNative.playMagnet(magnetUri, title);  // magnet (see limits)
+   TorraNative.playMagnet(magnetUri, title);  // magnet (native build)
    TorraNative.isNativePlayerAvailable();     // -> true
    ```
 
@@ -64,14 +70,24 @@ HTTPS.
 
 ## Status / honest limits
 
-- **A magnet URI alone is not playable yet.** It is received,
-  forwarded and shown in the player with an explanation, but turning
-  it into a stream still needs the native torrent engine: libtorrent
-  via NDK/JNI (prebuilt `.so` per ABI, `arm64-v8a` first), exposing
-  the same deadline piece scheduling as the Python core, feeding
-  ExoPlayer through a custom `DataSource` or a local range-bridge
-  HTTP server (mirroring `torrent_player/range_bridge.py`). None of
-  that is in this shell; the player plays resolved stream URLs.
+- **Magnet playback needs the native build.** With
+  `TORRA_BUILD_LIBTORRENT=on` (below), a magnet is resolved by
+  `PlaybackService`: libtorrent session -> metadata (120 s timeout)
+  -> largest video file selected, other files set to
+  do-not-download -> deadline/priority piece scheduling mirroring
+  `torrent_player/scheduler.py` -> `TorrentRangeBridge` on
+  `127.0.0.1` -> ExoPlayer plays the bridge URL. Downloaded data
+  stays in the app cache dir (`torra-torrents/`). In the default
+  build (native off, what CI produces) there is no
+  `libtorra_jni.so`: the magnet is received and the player says
+  exactly that, with the load error, instead of pretending.
+- Native-build limits, honestly: no OpenSSL/GnuTLS is cross-built,
+  so **HTTPS trackers and SSL torrents do not work** (DHT, UDP/HTTP
+  trackers and protocol encryption do). Piece reads are serialized
+  through one alert queue, the read cache holds a single piece, and
+  there is no resume-data persistence, file picker, or
+  download-progress UI yet. The bridge serves one file per session
+  and closes each HTTP connection after its range.
 - The local web UI server is **not in this repo yet**, and nothing in
   this app starts it. The catalog only displays it. Default address
   is `http://10.0.2.2:8765/` — from the Android **emulator**,
@@ -117,6 +133,61 @@ HTTPS.
   Gradle 8.9 via `gradle/actions/setup-gradle`, so CI does not need
   the wrapper).
 
+## Native torrent engine build (opt-in)
+
+The default build is Java-only: no NDK, no CMake, no native
+download, so CI debug stays fast and green. The native engine is
+switched on explicitly:
+
+```sh
+cd apps/android
+scripts/build-android-native.sh
+# = fetch pinned sources, then:
+#   TORRA_BUILD_LIBTORRENT=on gradle assembleDebug
+# and verify lib/<abi>/libtorra_jni.so for all three ABIs in the APK
+```
+
+Or by hand: `TORRA_BUILD_LIBTORRENT=on gradle assembleDebug`
+(env var or `-PTORRA_BUILD_LIBTORRENT=on`; `off` is the default).
+That wires `externalNativeBuild` (CMake 3.22.1) in
+`app/build.gradle` with `abiFilters arm64-v8a, armeabi-v7a, x86_64`
+and `c++_shared` STL, and makes the CMake tasks depend on the
+`fetchTorraNativeDeps` Gradle task.
+
+Pinned sources (`native-deps.properties`, the single source of
+truth for Gradle and the shell script):
+
+| Dependency | Version | Source | SHA-256 |
+| --- | --- | --- | --- |
+| libtorrent-rasterbar | 2.0.16 | upstream GitHub release tarball | `8463b8d7…34b9b` |
+| Boost (headers only) | 1.89.0 | archives.boost.io | `9de758db…13c93` |
+
+`scripts/fetch-native-deps.sh` downloads both into
+`.native-deps/` (gitignored), verifies SHA-256 before extracting
+(a mismatch deletes the file and fails), extracts libtorrent in
+full and only the `boost/` header tree (libtorrent >= 1.69 needs
+no compiled Boost libraries), and is idempotent via stamp files.
+The Boost tarball is ~190 MB, fetched once. libtorrent is built
+static (DHT + encryption + streaming on; I2P/logging/mutable
+torrents off) into one `libtorra_jni.so` per ABI.
+
+Extra prerequisites for the native build: an NDK (r26 or newer;
+AGP uses the installed default, `ndkVersion` is not pinned) and
+CMake 3.22.1 from the SDK
+(`sdkmanager "ndk;27.2.12479018" "cmake;3.22.1"` or Android
+Studio's SDK manager).
+
+The CMake project also configures on a desktop host, which is how
+the bridge is compile-checked without an NDK:
+
+```sh
+scripts/fetch-native-deps.sh
+cmake -S app/src/main/cpp -B /tmp/torra-host-build \
+    -DTORRA_LIBTORRENT_SOURCE_DIR=$PWD/.native-deps/libtorrent-rasterbar-2.0.16 \
+    -DTORRA_BOOST_SOURCE_DIR=$PWD/.native-deps/boost_1_89_0
+cmake --build /tmp/torra-host-build   # host libtorra_jni.so
+```
+
 ## Prerequisites
 
 - JDK 17
@@ -127,17 +198,24 @@ HTTPS.
 - Gradle 8.9+ (or the wrapper, once generated)
 
 Versions: Android Gradle Plugin 8.7.3, compile/target SDK 34,
-min SDK 26 (Android 8.0), Media3 1.4.1.
+min SDK 26 (Android 8.0), Media3 1.4.1, libtorrent-rasterbar
+2.0.16 + Boost 1.89.0 headers (native build only).
 
 ## Build & run
 
 ```sh
 cd apps/android
 gradle assembleDebug
-# APK: app/build/outputs/apk/debug/app-debug.apk
+# APK: app/build/outputs/apk/debug/app-debug.apk (Java-only, no magnet)
+
+# With the native torrent engine (NDK required, see above):
+scripts/build-android-native.sh
 
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n app.torra.android/.MainActivity
+# Magnet test (native build):
+adb shell am start -a android.intent.action.VIEW \
+    -d 'magnet:?xt=urn:btih:...&dn=Movie'
 ```
 
 ## Layout
@@ -147,17 +225,26 @@ apps/android/
 ├── settings.gradle
 ├── build.gradle                 # AGP 8.7.3 (apply false)
 ├── gradle.properties
+├── native-deps.properties       # pinned libtorrent/Boost + SHA-256
+├── scripts/
+│   ├── fetch-native-deps.sh     # download/verify/extract native deps
+│   └── build-android-native.sh  # fetch + TORRA_BUILD_LIBTORRENT=on build
 ├── gradle/wrapper/gradle-wrapper.properties   # Gradle 8.9 (jar TBD)
 └── app/
-    ├── build.gradle             # namespace/SDK/Media3 1.4.1/signing
+    ├── build.gradle             # namespace/SDK/Media3/signing/native switch
     ├── proguard-rules.pro
     └── src/main/
         ├── AndroidManifest.xml  # activities, PlaybackService, perms
+        ├── cpp/
+        │   ├── CMakeLists.txt   # libtorrent static + JNI, per ABI
+        │   └── torra_jni.cpp    # session/magnet/metadata/pieces/read
         ├── java/app/torra/android/
-        │   ├── MainActivity.java      # catalog WebView + JS bridge
-        │   ├── PlayerActivity.java    # full-screen PlayerView
-        │   ├── PlaybackService.java   # MediaSessionService + ExoPlayer
-        │   └── PlaybackRequest.java   # deep link / extra parsing
+        │   ├── MainActivity.java       # catalog WebView + JS bridge
+        │   ├── PlayerActivity.java     # full-screen PlayerView
+        │   ├── PlaybackService.java    # session + ExoPlayer + magnet
+        │   ├── PlaybackRequest.java    # deep link / extra parsing
+        │   ├── TorrentEngine.java      # JNI face + piece scheduling
+        │   └── TorrentRangeBridge.java # 127.0.0.1 range HTTP server
         └── res/
             ├── layout/{activity_main,activity_player}.xml
             ├── drawable/ic_stat_play.xml

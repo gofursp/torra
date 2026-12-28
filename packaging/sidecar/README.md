@@ -36,16 +36,20 @@ is consumed by Tauri. Neither should be committed.
 
 ## Limits
 
-- **libtorrent and mpv are not frozen in.** They are native,
-  platform-specific, and not reliably pip-installable. Catalog, UI,
-  and API work from the sidecar alone; torrent playback still needs
-  them installed on the user's machine and degrades with a clear
-  error when absent.
-- **The shell does not spawn the sidecar yet.** Bundling it is
-  packaging groundwork; starting/stopping it from the Tauri app
-  (and the matching capability permissions) is app work, out of
-  scope here. Until then, run `torra-server` (or `torra serve`)
-  manually before launching the desktop app.
+- **libtorrent and mpv are frozen in when vendor artifacts were
+  fetched first** (`python packaging/vendor/fetch-vendor.py`, pinned
+  + SHA-256-verified; see the vendor section of
+  `packaging/README.md`). They land under `vendor/` in the bundle,
+  where runtime discovery checks first (`TORRA_MPV_PATH` /
+  `TORRA_LIBTORRENT_PATH`, the PyInstaller bundle dir
+  `sys._MEIPASS`, next to the executable/sidecar, then `PATH` /
+  system packages). Without a vendor dist the sidecar is
+  stdlib-only and playback needs system copies, degrading with a
+  clear error when absent. Linux never bundles mpv (no official
+  standalone artifact); macOS bundled copies need macOS 15+.
+- **The desktop shell spawns and supervises the sidecar** when it
+  is installed next to the app (see `apps/desktop/README.md` for
+  the full server-discovery order and fallbacks).
 - Onefile self-extraction adds a small startup cost and writes to a
   temp dir on each launch; acceptable for a long-lived server.
 - macOS: the binary is signed as part of the app bundle in CI;

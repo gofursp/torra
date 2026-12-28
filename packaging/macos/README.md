@@ -7,7 +7,7 @@ mirrored in `tauri.bundle.json` next to this file.
   (drag-to-install). No background image yet (placeholder icons are
   still in use; add `dmg.background` with real artwork later).
 - **Minimum system**: macOS 11.0. The release matrix builds on
-  `macos-14` (Apple Silicon), so the `.app`/`.dmg` are arm64 only;
+  `macos-latest` (Apple Silicon), so the `.app`/`.dmg` are arm64 only;
   Intel Macs are not covered (see `packaging/README.md`).
 - **Entitlements**: `entitlements.plist` is wired via
   `bundle.macOS.entitlements`. It grants WKWebView JIT, the

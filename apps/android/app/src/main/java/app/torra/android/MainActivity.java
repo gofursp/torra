@@ -190,7 +190,7 @@ public class MainActivity extends Activity {
      *
      * <pre>
      * TorraNative.play(streamUrl, title)        // resolved stream URL
-     * TorraNative.playMagnet(magnetUri, title)  // magnet, not yet playable
+     * TorraNative.playMagnet(magnetUri, title)  // magnet (native build; see README)
      * TorraNative.isNativePlayerAvailable()     // -&gt; true
      * </pre>
      *

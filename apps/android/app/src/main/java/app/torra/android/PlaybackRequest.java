@@ -20,11 +20,12 @@ import java.util.Locale;
  *       VIEW intent.</li>
  * </ul>
  *
- * <p>A request is only <em>playable</em> when it carries a stream URL in a
- * scheme ExoPlayer can open directly. A magnet URI alone is not playable
- * yet: it still needs the native torrent engine / local range bridge to
- * turn it into a stream URL (see README). Such requests are preserved so
- * the player can say so honestly instead of failing silently.
+ * <p>A request is directly <em>playable</em> when it carries a stream URL
+ * in a scheme ExoPlayer can open. A magnet URI alone goes to
+ * {@link PlaybackService}, which resolves it through the native torrent
+ * engine / local range bridge into a stream URL when libtorra_jni.so is
+ * in the build; without the native library the player says so honestly
+ * instead of failing silently (see README).
  */
 final class PlaybackRequest {
 

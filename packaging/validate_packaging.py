@@ -175,6 +175,26 @@ def main() -> int:
                         "(https + sha256 / documented unavailable)")
         except Exception as exc:  # noqa: BLE001
             check(False, f"vendor manifest invalid ({exc})")
+    # Sidecar windowed build: console=False must stay in the spec,
+    # and build-sidecar.py must not pass makespec-only flags --
+    # PyInstaller rejects those when a .spec file is given, which
+    # broke the v0.2.0 release build on 2026-12-29.
+    spec_text = (REPO / "packaging/sidecar/torra-server.spec").read_text(
+        encoding="utf-8")
+    check("console=False" in spec_text,
+          "torra-server.spec keeps console=False (no console window)")
+    build_sidecar_text = (
+        REPO / "packaging/sidecar/build-sidecar.py").read_text(
+            encoding="utf-8")
+    makespec_flags = [flag for flag in
+                      ("--windowed", "--noconsole", "--nowindowed",
+                       "--console")
+                      if f'"{flag}"' in build_sidecar_text
+                      or f"'{flag}'" in build_sidecar_text]
+    check(not makespec_flags,
+          "build-sidecar.py passes no makespec-only flags with .spec"
+          + (f" (found {makespec_flags})" if makespec_flags else ""))
+
     release_text = (REPO / ".github/workflows/release.yml").read_text(
         encoding="utf-8")
     check("fetch-vendor.py" in release_text

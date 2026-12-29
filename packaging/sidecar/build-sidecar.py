@@ -116,9 +116,12 @@ def main() -> int:
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
-        # Windowed: no console window on Windows (spec also sets
-        # console=False; keep both so a spec edit cannot regress it).
-        "--windowed",
+        # No makespec-only flags here: PyInstaller rejects them when
+        # a .spec file is given ("makespec options not valid when a
+        # .spec file is given"), which broke the v0.2.0 release
+        # build on 2026-12-29. The windowed/no-console behaviour
+        # lives in torra-server.spec (console=False) and is guarded
+        # by packaging/validate_packaging.py.
         "--workpath", str(WORK_DIR),
         "--distpath", str(DIST_DIR),
         str(SPEC),
